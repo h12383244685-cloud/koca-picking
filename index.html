@@ -3001,6 +3001,12 @@ footer.summary-bar {
     </div>
     <p class="hint" style="font-size: 0.6875rem; margin-top: 4px;">可直接刷寄件單條碼或手動輸入 (按 Enter 直接建立)。</p>
 
+    <!-- 🚚 物流商: 手建單沒有任何自動來源, 不在這裡點就永遠是「❓ 沒記到物流商」(見 renderCarrierPicks) -->
+    <label style="display:block; font-size:0.75rem; color:var(--text-soft); margin: 14px 0 5px;">
+      走哪一家物流 <span style="font-weight:normal;">(點一下就好 — 司機交件單要數這個)</span>
+    </label>
+    <div id="manual-carrier-row" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+
     <div style="height: 16px"></div>
     <div class="row">
       <button class="btn outline" id="manual-cancel" style="flex:1;">取消</button>
@@ -3195,6 +3201,13 @@ footer.summary-bar {
       </div>
     </div>
     <div id="repl-customer-risk" style="margin-top: 6px;"></div>
+
+    <!-- 🚚 物流商: 補寄單箱號常常是 KOCA179… 這種, 猜不出物流商。不在這裡點就會落在「❓ 沒記到物流商」。
+         依據:2026/11/25 當天 15 箱對不出物流商, 其中 13 箱就是官網補寄。 -->
+    <label style="display:block; font-size:0.75rem; color:var(--text-soft); margin: 14px 0 5px;">
+      走哪一家物流 <span style="font-weight:normal;">(點一下就好 — 司機交件單要數這個)</span>
+    </label>
+    <div id="repl-carrier-row" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
 
     <label style="display:block; font-size:0.75rem; color:var(--text-soft); margin: 12px 0 4px;">補寄原因</label>
     <select id="repl-reason" style="width:100%; padding:10px; font-size:0.875rem; border:1px solid var(--border); border-radius:8px; background:white;">
@@ -3544,7 +3557,7 @@ const SPEC_MAP_KEY = "picking_spec_map_v1";
 const SPEC_MAP_INIT_KEY = "picking_spec_map_init_v1";
 const PLATFORM_KEY = "picking_platform_v1";
 // App 版本號 (每次部署改這裡, 方便確認手機是否載到最新版)
-const APP_VERSION = "v14.17 · 2026-11-26";
+const APP_VERSION = "v14.19 · 2026-12-08";
 
 // ════════════════════════════════════════════════════════════════
 // 📓 App 狀態紀錄(事件/錯誤日誌)
@@ -3669,6 +3682,20 @@ const DEFAULT_SPEC_MAP = {
   "Dusty MINI 1 一般版●預購":   [{ sku: "KVC-18MV45", qty: 1 }],
   "簡約白【單主機款】送6件套":      [{ sku: "KVC-40MV46", qty: 1 }],
   "簡約白【日本熱銷旗艦款】送6件套":  [{ sku: "KVC-40MV46", qty: 1 }],
+  // 🆕 2026/12/08 Kyle 回報(蝦皮單 2611232WGCS0V1 對不到商品)。
+  //   蝦皮把這個規格改名了, 而且**多了充電座**, 所以兩個地方都對不上:
+  //     舊:簡約白【日本熱銷旗艦款】送6件套      → 主機 1
+  //     新:簡約白【旗艦版】充電座+送6件套       → 主機 1 + 充電底座 1
+  //   Kyle 2026/12/08 確認:規格名稱**有寫「充電座」就是含充電座**, 沒寫就是只有主機。
+  //   佐證:近 30 天充電底座出 5 件, 其中 4 件跟主機同一箱出 —— 同仁本來就在一起包,
+  //        只是系統沒認出來, 每次都得人工處理。
+  //   ⚠ 底座選白色那顆(KVC-40MV46-BAS, 庫存 1255)。黑色是 KVC-40MV46-BBAS(庫存 1),
+  //     規格寫「簡約白」→ 白的。選錯會扣不動庫存(見 v14.14 壁掛 HD-WH-W 那次)。
+  //   ⚠ 「送6件套」不列 SKU —— 跟上面兩筆一致, 6件套本來就沒進商品庫。
+  //   📌 這是**規格欄位本身**當 key, 不是「商品名+規格」。蝦皮的商品名是行銷標題,
+  //     隨時會改; 規格欄位穩定得多。shopeeItemsToTotals() 會先用合起來的字串試,
+  //     對不到再單獨拿 spec 試一次 —— 所以鍵建在 spec 上, 標題改了也還對得到。
+  "簡約白【旗艦版】充電座+送6件套":  [{ sku: "KVC-40MV46", qty: 1 }, { sku: "KVC-40MV46-BAS", qty: 1 }],
   // v14.14: 壁掛改出黑色 —— 白色(HD-WH-W)已停產/無庫存, Kyle 2026/11/24 確認。
   // ⚠ 改這裡只對「全新安裝」有效。現役手機的 specMap 存在 localStorage,
   //   下面補預設的邏輯是 `if (!(spec in specMap))` —— 只補缺的、不覆蓋已存在的,
@@ -7824,6 +7851,9 @@ function _channelLabel(ch) {
   if (c.includes("shopee") || c.includes("蝦皮")) return "蝦皮";
   if (c.includes("momo")) return "MOMO";
   if (c.includes("coupang") || c.includes("酷澎")) return "酷澎";
+  // 🌐 池子也放得了官方的單(2026/11/27 小卡推的全家測試單就是 channel=koca)。
+  //   沒有這一條的話橫幅會照字面印出「koca」—— 同仁看不懂那是官方。
+  if (c.includes("koca") || c.includes("官方") || c.includes("官網")) return "官方";
   return String(ch).trim();
 }
 
@@ -7837,6 +7867,11 @@ function _channelPlatformKey(ch) {
   if (c.includes("shopee") || c.includes("蝦皮")) return "a1";
   if (c.includes("momo")) return "momo";
   if (c.includes("coupang") || c.includes("酷澎")) return "coupang";
+  // 🌐 官方也是一個正式通路(PLATFORMS.koca), 不是「認不出來」。
+  //   以前回 null → 從池子刷出來的官方單, 出貨紀錄的通路欄位是空的,
+  //   對帳時那幾張會變成「未指定」, 統計和 ERP 客戶名全部對不到。
+  //   ⚠ 這不是「猜」—— koca 是池子明確送過來的 channel 值, 跟 shopee / momo 同一個地位。
+  if (c.includes("koca") || c.includes("官方") || c.includes("官網")) return "koca";
   return null;
 }
 
@@ -8966,13 +9001,29 @@ function _kocaCarrierLabel(o) {
 //   格式依據:2026/10/06–13 實際 443 筆官方包裹的分佈
 //   G+7碼 / G+11碼 = 7-11(184+30) · 16 開頭 11 碼 = 全家(73) · 12 碼純數字 = 黑貓(133)
 //   50 開頭 8 碼 = 綠界廠商編號, 不是物流單號(11)
-function parcelCarrierOf(p) {
+//   ⚠ 第二個參數 e(出貨紀錄那一筆)是選填的。有帶的話才知道這箱是哪個通路的,
+//      才擋得住下面那條「酷澎不要猜」—— 沒帶就維持原本的行為, 不會壞掉。
+function parcelCarrierOf(p, e) {
   if (p && p.carrierLabel) return { label: String(p.carrierLabel), sure: true, why: "出貨當下記下來的" };
   const t = String((p && p.trackingNo) || "").trim().toUpperCase();
   const boxId = String((p && p.id) || "").trim().toUpperCase();
   const raw = String((p && p.rawScan) || "").toUpperCase();   // 當初刷進來的「整串」原始內容
   // 沒存物流單號時退回用箱號判斷 —— 超商單的箱號本來就是刷標籤刷進來的那一段。
   const code = t || boxId;
+  // 🅒 酷澎的「純數字箱號」不可以拿去套新竹 / 黑貓的規則。
+  //   依據(2026/11/27 查 90 天實際紀錄):
+  //     ・確認是新竹的 10 碼箱號 —— 蝦皮 5087… 224 箱、MOMO 7344…/4971… 19 箱, 共 243 箱有物流商佐證
+  //     ・酷澎的 10 碼箱號 —— 27 箱**全部**是 1840… 開頭, 而且**一箱都沒有被確認過是新竹**
+  //   號碼開頭完全不同, 等於是拿別家的規律去套酷澎, 沒有依據。
+  //   而且猜錯的方式最糟:它會**安靜地**被算進新竹那一格, 畫面只說「推測」,
+  //   不會說「這箱可能根本不是新竹」→ 司機當場數不對, 而且找不到是哪一箱。
+  //   (Kyle 2026/11/27 回報:當天「新竹 8 箱」裡有 1 箱 1840961415 其實是酷澎的)
+  //   ⚠ 只擋純數字。字母+7碼 那種是 7-11 交貨便代碼的格式, 形狀夠特別、不會巧合撞到, 照舊判。
+  const _chan = String((e && e.platform) || (p && p.shopeeOrder && p.shopeeOrder.channel) || "").toLowerCase();
+  if (/coupang|酷澎/i.test(_chan) && /^\d+$/.test(code)) {
+    return { label: "無法判斷", sure: false,
+      why: `這是酷澎的單, 箱號「${code}」是純數字。「純數字 → 新竹 / 黑貓」這條規則的依據全部來自官網 / 蝦皮 / MOMO 的樣本, 酷澎從來沒有任何一箱被確認過走那幾家 —— 所以不猜, 請人確認走哪一家。` };
+  }
   // ⚠ 分不出來時一定要講「為什麼」。只寫「無法判斷」等於把問題丟回給人, 而他還是不知道要去查什麼。
   if (/^[A-Z]\d{7}$/.test(code) || /^[A-Z]\d{11}$/.test(code)) return { label: "7-11", sure: false, why: "單號是「英文字母 + 7 或 11 碼數字」= 7-11 交貨便" };
   if (/^16\d{9}$/.test(code)) return { label: "全家", sure: false, why: "單號是「16 開頭 11 碼」= 全家寄件代碼" };
@@ -9010,6 +9061,50 @@ function parcelCarrierOf(p) {
   if (!t) return { label: "沒有物流單號", sure: false, why: "這箱沒有存到物流單號 — 可能是建單時官網還沒產生單號, 或這張是手動開的" };
   return { label: "無法判斷", sure: false, why: `單號「${t}」的格式不在已知的任何一種(7-11 / 全家 / 黑貓)` };
 }
+// ===== 🚚 建單時直接記物流商 (v14.18) =====
+// 司機交件單的每一個數字, 都是「出貨當下記下來的物流商」加總出來的。
+//   通路單刷標籤時會從訂單池拿到物流別 → 有來源;
+//   **手建單和補寄單完全沒有來源** —— App 以前沒有任何地方可以記。
+//   代價(2026/11/25 實際紀錄):那天 189 箱裡有 15 箱對不出物流商, 其中 13 箱是官網補寄,
+//   箱號是 KOCA1795577504771ZYT 這種, 再怎麼猜都猜不出來 → 全部掉進「❓ 沒記到物流商」。
+//   司機來收貨的時候, 那 13 箱**不在任何一家的數字裡**。
+//   → 建單時點一下, 一秒鐘, 那些箱子就回到正確的格子。
+// ⚠ 刻意不設預設值。預設一家等於「同仁沒注意就幫他答了」, 那比空白更危險 ——
+//   空白會紅字叫出來, 填錯只會安靜地算進別家。
+const CARRIER_PICKS = [
+  ["7-11", "🏪 7-11"], ["全家", "🏬 全家"], ["萊爾富", "🏪 萊爾富"],
+  ["黑貓宅急便", "🐱 黑貓"], ["新竹物流", "🚚 新竹"],
+  ["蝦皮店到店", "🛒 蝦皮店到店"], ["蝦皮店到家", "🛒 蝦皮店到家"], ["中華郵政", "📮 郵局"],
+];
+const _pickedCarrier = { manual: "", repl: "" };
+function renderCarrierPicks(which) {
+  const row = document.getElementById(which + "-carrier-row");
+  if (!row) return;
+  row.innerHTML = CARRIER_PICKS.map(([v, label]) => {
+    const on = _pickedCarrier[which] === v;
+    return `<button type="button" data-carrier-pick="${which}" data-carrier-val="${escapeHtml(v)}"`
+      + ` class="btn ${on ? "" : "outline"} sm" style="font-size:0.78rem; padding:7px 11px;`
+      + (on ? " background:var(--primary); color:white; font-weight:700; border-color:var(--primary);" : "") + `">`
+      + escapeHtml(label) + `</button>`;
+  }).join("");
+}
+function setPickedCarrier(which, val) {
+  // 再點一次同一家 = 取消選取 (點錯了不用找「清除」按鈕)
+  _pickedCarrier[which] = (_pickedCarrier[which] === val) ? "" : val;
+  renderCarrierPicks(which);
+}
+document.addEventListener("click", (e) => {
+  const b = (e.target && e.target.closest) ? e.target.closest("button[data-carrier-pick]") : null;
+  if (b) setPickedCarrier(b.dataset.carrierPick, b.dataset.carrierVal || "");
+});
+// 建單前問一次 —— 不擋(趕貨時擋人比漏記嚴重), 但一定要把代價講白
+function _confirmNoCarrier(which) {
+  if (_pickedCarrier[which]) return true;
+  return confirm("還沒選物流商。\n\n這箱在「🚚 司機交件單」會被歸到「❓ 沒記到物流商」,"
+    + "司機來收的時候,它不會出現在 7-11 / 全家 / 黑貓 任何一家的數字裡。\n\n"
+    + "【確定】= 還是先建單(之後要自己記得補)\n【取消】= 回去點一下");
+}
+
 // ===== 🚚 司機交件單 (v14.7) =====
 // 司機來收貨時要當場數「7-11 幾箱、全家幾箱」。以前算不出來, 因為物流商根本沒被存下來 ——
 // v14.7 起刷標籤查到訂單池就存 carrierLabel(蝦皮自己給的物流別), 這裡才有確定值可用。
@@ -9050,7 +9145,7 @@ function handoverData(offset) {
     if (!e.completedAt) continue;
     if (new Date(e.completedAt).toLocaleDateString("zh-TW") !== key) continue;
     for (const p of (e.parcels || [])) {
-      const r = parcelCarrierOf(p);
+      const r = parcelCarrierOf(p, e);   // 帶 e 進去, 才知道這箱是哪個通路的(酷澎不猜那條要用)
       const g = _isUnknownCarrier(r) ? _HANDOVER_UNKNOWN : _handoverGroup(r.label);
       const gr = (groups[g] = groups[g] || { name: g, n: 0, sure: 0, guess: 0, boxes: [] });
       gr.n++;
@@ -12634,7 +12729,7 @@ function _carrierBreakdownHtml(days) {
     if (!(t >= cutoff)) continue;
     for (const p of (e.parcels || [])) {
       if (!p) continue;
-      const c = parcelCarrierOf(p);
+      const c = parcelCarrierOf(p, e);
       const row = tally[c.label] = tally[c.label] || { parcels: 0, items: 0, sure: 0, guess: 0, bad: [] };
       row.parcels++; totalP++;
       const n = Object.values(p.items || {}).reduce((s, q) => s + (Number(q) || 0), 0);
@@ -13777,7 +13872,21 @@ function extractParcelId(raw) {
     const _segs = s.split("||").map(x => String(x || "").trim()).filter(x => x !== "");
     const _lastSeg = (_segs.length ? _segs[_segs.length - 1] : "").toUpperCase();
     if (_lastSeg) {
-      if (!/^\d{6}[A-Z0-9]{8}$/.test(_lastSeg)) window._lastScanOddLastSeg = _lastSeg;
+      // ⚠ 形狀檢查要先把尾巴的標點拿掉再比,而且不只認蝦皮那一種形狀。
+      //   ① 實體標籤的最後一段是「2611231UKWFHQ7.」—— **結尾有一個句點**。
+      //      11/20、11/23、10/30 三張蝦皮全家標籤全部都有,無一例外。
+      //      原本直接比 ^\d{6}[A-Z0-9]{8}$ → 連「完全正常、而且確實查得到單」的全家標籤
+      //      都會跳警告 → 這個警告等於 100% 會出現 → 同仁每次都按掉,
+      //      **真的有問題的那一次也會被一起按掉**(見 CLAUDE.md「警告跳久了就會被無視」)。
+      //   ② 16 碼純數字也是對的答案:MOMO 的全家標籤最後一段是**空白**,
+      //      抽到的會是前一段的物流條碼(5501261430000004 這種)。
+      //      11/13–11/17 共 19 箱都是這個樣子 —— 那就是這種標籤唯一能用的號碼, 不該警告。
+      //   ⚠ 只放寬「要不要警告」, **回傳值完全不動** —— 箱號仍然原封不動帶句點,
+      //      不然會對不上既有出貨紀錄裡存的舊箱號。
+      const _segShape = _lastSeg.replace(/[^A-Z0-9]+$/, "");
+      if (!/^\d{6}[A-Z0-9]{8}$/.test(_segShape) && !/^\d{16}$/.test(_segShape)) {
+        window._lastScanOddLastSeg = _lastSeg;
+      }
       return _lastSeg;
     }
   }
@@ -18467,6 +18576,7 @@ function showHealthCheck(issues, onForce) {
 document.getElementById("open-manual-order-btn").addEventListener("click", () => {
   document.getElementById("manual-platform-select").value = currentPlatform || "";
   document.getElementById("manual-parcel-id").value = "";
+  _pickedCarrier.manual = ""; renderCarrierPicks("manual");   // 上一張單選的不要留到下一張
   document.getElementById("manual-order-modal").hidden = false;
   setTimeout(() => {
     const inp = document.getElementById("manual-parcel-id");
@@ -18508,6 +18618,7 @@ document.getElementById("manual-create").addEventListener("click", () => {
   if ((state.completedParcels || []).find(p => p.id === parcelId)) {
     if (!confirm(`寄件單號 ${parcelId} 在當前批次已完成過, 仍要建立新單?`)) return;
   }
+  if (!_confirmNoCarrier("manual")) { renderCarrierPicks("manual"); return; }
 
   // 切換通路
   currentPlatform = platform;
@@ -18521,7 +18632,9 @@ document.getElementById("manual-create").addEventListener("click", () => {
     filter: "all",
     loadedDate: new Date().toISOString().slice(0, 10),
     scanMode: true,
-    activeParcel: { id: parcelId, items: {}, startedAt: new Date().toISOString() },
+    // 🚚 物流商在這裡就記進包裹 —— 司機交件單讀的就是 parcel.carrierLabel
+    activeParcel: { id: parcelId, items: {}, startedAt: new Date().toISOString(),
+                    ...(_pickedCarrier.manual ? { carrierLabel: _pickedCarrier.manual } : {}) },
     completedParcels: [],
     appendLevel: 1,
     continuationOf: null,
@@ -18567,6 +18680,7 @@ function openReplacementModal(prefillId) {
   document.getElementById("repl-customer-phone").value = "";
   document.getElementById("repl-reason").value = "商品缺漏";
   document.getElementById("repl-note").value = "";
+  _pickedCarrier.repl = ""; renderCarrierPicks("repl");   // 上一張單選的不要留到下一張
   document.getElementById("replacement-order-modal").hidden = false;
   setTimeout(() => {
     // 有預填單號(下一位客人) → 直接聚焦手機; 否則聚焦單號
@@ -18618,6 +18732,7 @@ document.getElementById("repl-create").addEventListener("click", () => {
   if ((state.completedParcels || []).find(p => p.id === parcelId)) {
     if (!confirm(`寄件單號 ${parcelId} 在當前批次已完成過, 仍要建立補寄單?`)) return;
   }
+  if (!_confirmNoCarrier("repl")) { renderCarrierPicks("repl"); return; }
 
   currentPlatform = platform;
   try { localStorage.setItem(PLATFORM_KEY, platform); } catch(err) {}
@@ -18629,7 +18744,9 @@ document.getElementById("repl-create").addEventListener("click", () => {
     filter: "all",
     loadedDate: new Date().toISOString().slice(0, 10),
     scanMode: true,
-    activeParcel: { id: parcelId, items: {}, startedAt: new Date().toISOString() },
+    // 🚚 物流商在這裡就記進包裹 —— 司機交件單讀的就是 parcel.carrierLabel
+    activeParcel: { id: parcelId, items: {}, startedAt: new Date().toISOString(),
+                    ...(_pickedCarrier.repl ? { carrierLabel: _pickedCarrier.repl } : {}) },
     completedParcels: [],
     appendLevel: 1,
     continuationOf: null,
