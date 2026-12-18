@@ -3557,7 +3557,7 @@ const SPEC_MAP_KEY = "picking_spec_map_v1";
 const SPEC_MAP_INIT_KEY = "picking_spec_map_init_v1";
 const PLATFORM_KEY = "picking_platform_v1";
 // App 版本號 (每次部署改這裡, 方便確認手機是否載到最新版)
-const APP_VERSION = "v14.20 · 2026-12-14";
+const APP_VERSION = "v14.21 · 2026-12-18";
 
 // ════════════════════════════════════════════════════════════════
 // 📓 App 狀態紀錄(事件/錯誤日誌)
@@ -7308,6 +7308,40 @@ function _packSizeInName(name) {
 //   把備註的名字拆成關鍵詞, 每個關鍵詞都要出現在該品項名稱裡, 而且「只能對到一項」。
 //   對到 0 項或 2 項以上 → 不動, 保留紅色橫幅讓同仁自己判斷 (寧可他手動減, 也不要我猜錯少出貨)。
 // 回傳: [{text, sku, name, removed}] 給呼叫端報告
+// 🚫 「僅寄單」偵測:備註說「本次不含 X」, 而這張單要出的**就是 X** → 連動規則不可以觸發。
+//
+//   2026/12/18 Kyle 實際踩到(官網單 KOCA1797397120851C6M):
+//     單上只有「JOY LITE收納包 ×1」, 按下「套用並記住對應」之後
+//     連動把 Joy Lite 1 主機 ×1 自動加進去, **而且預填成已裝箱(2 件 / 100%)** ——
+//     再按一下「完成此筆」就是免費寄出一台投影機, 而畫面上完全正常。
+//
+//   ⚠ 連動規則本身是對的(Kyle:「我們是用投影機收納包去連動投影機」), 不可以刪掉。
+//     錯的是缺貨後官網多了一種以前不存在的單:僅寄單只出收納包, 卻把原單的備註整段複製過來。
+//
+//   ⚠ remark 一定要由**呼叫端把訂單上的備註傳進來**, 絕對不可以在這裡讀 state.kocaRemark ——
+//     _expandKocaBundles 比 `state.kocaRemark = o.remark` **更早**跑, 讀到的會是**上一張單**的備註
+//     (CLAUDE.md「殘留狀態當成新基準」)。applyKocaNameMapping 那條路則是建單後才跑, 傳 state 的才對。
+//
+//   ⚠ 比對一律共用 _parseExcludedFromRemark / _nameTokens / normalizeProdName,
+//     不另外寫一套文字規則(CLAUDE.md「同一件事寫兩份規則 = 改了一邊忘了另一邊, 而且沒有人會發現」)。
+function _remarkExcludesItem(remark, it) {
+  if (!remark || !it) return false;
+  try {
+    const excl = _parseExcludedFromRemark(remark);
+    if (!excl.length) return false;
+    const n = normalizeProdName((it.name || "") + " " + (it.sku || ""));
+    return excl.some(ex => {
+      const toks = _nameTokens(ex.name);
+      return toks.length > 0 && toks.every(t => n.includes(t));
+    });
+  } catch (e) {
+    // 判讀失敗就維持原本行為(照常連動)—— 這道防線自己壞掉時,
+    // 不可以順手改變既有流程, 否則真的加購單會變成漏出主機。
+    console.warn("[bundle] 僅寄單判讀失敗, 照舊連動", e);
+    return false;
+  }
+}
+
 function applyRemarkExclusions() {
   const excl = _parseExcludedFromRemark(state.kocaRemark || "");
   if (!excl.length) return [];
@@ -8596,7 +8630,9 @@ function buildListFromKocaOrder(o, gate) {
   }
   // 官網訂單: 商品連動 — 把連動規則的 trigger 商品(如投影機收納組)的子項(投影機主機)也展開進清單
   _lastBundleExpanded = null;
-  _expandKocaBundles(items);
+  // ⚠ 備註要從訂單物件 o 傳進去, **不可以**讓它自己讀 state.kocaRemark ——
+  //   這一行比下面的 `state.kocaRemark = o.remark` 更早跑, state 裡還是上一張單的備註。
+  _expandKocaBundles(items, (o && o.remark) ? String(o.remark) : "");
   // 必要商品 (自由計數)
   for (const p of library) {
     if (p.essential && !items.find(it => it.sku === p.sku)) {
@@ -8852,12 +8888,13 @@ function kocaBatchActive() {
 //
 // 所以: 問一次, 答「要」就照常加並預填(視同官網訂單本來就有), 答「不要」就完全不加。
 // 套組(_fromSpec)本來就已經拆好完整內容, 一律跳過不問。
-function _expandKocaBundles(items) {
+function _expandKocaBundles(items, remark) {
   if (!Array.isArray(items) || typeof BUNDLE_RULES === "undefined") return items;
   // 先算出「如果要加, 會加什麼」, 不動 items
   const plan = [];   // [{sku, name, qty}]
   const triggers = [];
   const askNames = [];   // 這次需要問一次的官網品名
+  const blockedByRemark = [];   // 因為「僅寄單」而刻意不連動的 trigger 品名
   for (const it of items) {
     if (it.essential || it.unmapped) continue;
     if (it._fromSpec) continue; // 規格對應表已經拆好完整內容, 再展開一次會變兩倍 (買1組變主機2、濾芯8)
@@ -8867,6 +8904,10 @@ function _expandKocaBundles(items) {
     if (it._userMapped) continue;
     const rule = BUNDLE_RULES.find(r => r.trigger === it.sku);
     if (!rule || !Array.isArray(rule.children)) continue;
+
+    // 🚫 僅寄單:備註說「本次不含這一項」, 但這張單要出的就是它 → 不可以帶出主機。
+    //   不出聲會變成另一種靜默錯誤(同仁以為連動壞了跑去手動加), 所以要記下來講出來。
+    if (_remarkExcludesItem(remark, it)) { blockedByRemark.push(it.name || it.sku); continue; }
 
     // 🔴 修正一:子項已經在這張單上了, 就不要再加。
     //   官網單把主機和收納包分成兩列時, 舊版會把「已經有的主機」再加一次 → 主機變 ×2。
@@ -8923,6 +8964,12 @@ function _expandKocaBundles(items) {
       if (hit) hit.qty += addQty;
       else plan.push({ sku: c.sku, name: nm, qty: addQty, category: (libP && libP.category) || "其他" });
     }
+  }
+  // 🚫 僅寄單擋下來的要講出來 —— 不講的話同仁會以為連動壞了, 跑去手動補一台主機,
+  //    那就跟沒擋一樣。講清楚「為什麼不加」他才知道這是對的。
+  if (blockedByRemark.length > 0) {
+    const _b = [...new Set(blockedByRemark)].join("、");
+    setTimeout(() => showToast(`📄 這張單的備註寫「本次不含 ${_b}」—— 判定是僅寄單,沒有帶出連動商品。請照清單正常出貨。`, 8000), 600);
   }
   if (plan.length === 0) return items;
   // ⚡ 直接加入, 不再詢問 (Kyle 2026/09: 每張單都要點「是」太拖時間)。
@@ -9844,7 +9891,12 @@ function applyKocaNameMapping() {
     //   ⚡ 直接加, 不詢問 (Kyle 2026/09: 每次都要點很拖時間)。加完會明講加了什麼;
     //      某條規則常誤加就到 ⚙ 設定 → 📦 連動規則 停掉那一條。
     const _rule = (typeof BUNDLE_RULES !== "undefined") ? BUNDLE_RULES.find(r => r.trigger === prod.sku) : null;
-    if (_rule && Array.isArray(_rule.children)) {
+    // 🚫 僅寄單:備註說「本次不含這一項」, 而這張單要出的就是它 → 不連動。
+    //   這條路(指定對應)以前完全沒有這道防線, 2026/12/18 Kyle 就是在這裡被加了一台主機。
+    //   ⚠ 這裡用 state.kocaRemark 是對的 —— 指定對應發生在建單**之後**, 備註已經是這張單的。
+    if (_rule && _remarkExcludesItem(state.kocaRemark || "", { name: prod.name, sku: prod.sku })) {
+      setTimeout(() => showToast(`📄 這張單的備註寫「本次不含 ${prod.name}」—— 判定是僅寄單,沒有帶出連動商品。請照清單正常出貨。`, 8000), 400);
+    } else if (_rule && Array.isArray(_rule.children)) {
       const _trigQty = it.expected || 0;
       const _childDesc = _rule.children.map(c => `${c.name || c.sku} ×${(c.qty || 1) * _trigQty}`).join("、");
       if (_trigQty > 0) {
