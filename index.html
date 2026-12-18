@@ -3557,7 +3557,7 @@ const SPEC_MAP_KEY = "picking_spec_map_v1";
 const SPEC_MAP_INIT_KEY = "picking_spec_map_init_v1";
 const PLATFORM_KEY = "picking_platform_v1";
 // App 版本號 (每次部署改這裡, 方便確認手機是否載到最新版)
-const APP_VERSION = "v14.19 · 2026-12-08";
+const APP_VERSION = "v14.20 · 2026-12-14";
 
 // ════════════════════════════════════════════════════════════════
 // 📓 App 狀態紀錄(事件/錯誤日誌)
@@ -13017,21 +13017,117 @@ function scanAnomalies(entries, days) {
   return out;
 }
 
+// 🧯 「庫存帳扣到 0, 卻還在繼續出貨」(v14.20)
+//
+//   為什麼需要(2026/12/14 實際踩到):Joy Lite 1 主機庫存顯示 0, 但 12/01 以來出了 973 台,
+//   當天還出了 86 台。查了才知道不是缺貨 —— 是**這本帳扣到見底了**。
+//   扣帳那一行是 `qty = Math.max(0, beforeQty - inc)`(見 applyStockForEntry):
+//   **地板是 0, 不會變負數** → 見底之後每出一台都是對著 0 扣, 超出的量完全沒被記下來。
+//   所以 0 的意思不是「沒貨」, 是「**我已經數不下去了, 只能告訴你至少少這麼多**」。
+//
+//   ⚠ 而且低庫存提醒只在「從有變成 0」那一刻叫一次(justCrossed 的 beforeQty > 0 條件),
+//     之後 beforeQty 本身就是 0, 永遠不會再叫 —— 這就是為什麼放了那麼久沒人知道。
+//     這正是 CLAUDE.md 那條「**「不知道」被顯示成「沒發生」**」:0 看起來像個正常數字。
+//
+//   ⚠ Kyle 2026/12/14:「我會沒時間對準庫存 因為太忙了, 用成提醒就好了 然後不要一直出現」
+//     → ① 不發 toast、不發 Discord、不跳窗, 只併進既有的「累積異常」那個中性灰摺疊區
+//       ② 每個 SKU 可以按「知道了」靜音 7 天; 靜音中就完全不出現(連數字都不算)
+//       ③ 有**新的** SKU 見底時照樣會出現 —— 靜音是按 SKU 記的, 不是整個關掉
+//     (做法跟 Worker 的 dupReported 同一套:記住報過哪幾個, 只報沒報過的。
+//      不可以用「狀態改變才叫」—— 這個狀態會一直是 true, 新的會被舊的擋住。)
+//
+//   ⚠ 這支**只讀不寫**庫存與出貨紀錄, 唯一會寫的是自己的靜音表。
+const STOCK_FLOOR_ACK_KEY = "picking_stock_floor_ack_v1";
+const STOCK_FLOOR_SNOOZE_DAYS = 7;
+
+function loadFloorAck() {
+  try {
+    const r = JSON.parse(localStorage.getItem(STOCK_FLOOR_ACK_KEY) || "{}");
+    return (r && typeof r === "object" && !Array.isArray(r)) ? r : {};
+  } catch (e) { return {}; }
+}
+function saveFloorAck(m) {
+  try { localStorage.setItem(STOCK_FLOOR_ACK_KEY, JSON.stringify(m || {})); } catch (e) {}
+}
+
+function scanStockFloor(entries, days) {
+  const out = { items: [], muted: 0 };
+  try {
+    const cutoff = Date.now() - (days || 30) * 86400000;
+    const ship = {};   // sku → 近 N 天真的出去的量
+    for (const e of (Array.isArray(entries) ? entries : [])) {
+      if (!e || !e.completedAt) continue;
+      // 退貨 / 入倉是「進來」不是「出去」, 算進去會讓這條判斷失真
+      if (e.orderType === "return" || e.orderType === "inbound") continue;
+      const t = new Date(e.completedAt).getTime();
+      if (!Number.isFinite(t) || t < cutoff) continue;
+      for (const it of (Array.isArray(e.items) ? e.items : [])) {
+        if (!it || it.essential) continue;                      // 包材自由計數, 不扣帳
+        const sku = String(it.sku || "");
+        if (!sku || it.unmapped || sku.startsWith("__KOCA_UNMAPPED_")) continue;  // 假 SKU 本來就不扣
+        const packed = Number(it.packed) || 0;
+        if (packed > 0) ship[sku] = (ship[sku] || 0) + packed;
+      }
+    }
+    const ack = loadFloorAck();
+    const now = Date.now();
+    for (const sku of Object.keys(ship)) {
+      // ⚠ 一定要用 hasOwnProperty:商品庫裡「沒有這個 SKU」(例如鏡像裝置還沒拉到庫存)
+      //   跟「庫存是 0」是兩件事。用 `!stockMap[sku]` 會把前者也算進來 → 整頁都是假警報。
+      if (!Object.prototype.hasOwnProperty.call(stockMap, sku)) continue;
+      const s = stockMap[sku] || {};
+      if ((Number(s.qty) || 0) !== 0) continue;                 // 還有庫存 → 不是見底
+      const at = Date.parse(ack[sku] || "");
+      if (Number.isFinite(at) && (now - at) < STOCK_FLOOR_SNOOZE_DAYS * 86400000) { out.muted++; continue; }
+      const lib = (typeof library !== "undefined" && Array.isArray(library))
+        ? library.find(p => p && p.sku === sku) : null;
+      out.items.push({ sku, name: (lib && lib.name) || s.name || "", qty30: ship[sku] });
+    }
+    out.items.sort((a, b) => b.qty30 - a.qty30);
+  } catch (err) {
+    console.warn("[floor] scan failed", err);
+  }
+  return out;
+}
+
+// 「知道了」= 把目前列出來的這幾個 SKU 靜音 N 天。
+//   ⚠ 只靜音**現在真的列出來的那幾個**, 不是整項功能關掉 —— 之後有別的 SKU 見底還是會講。
+function ackStockFloor() {
+  let f; try { f = scanStockFloor(allHistory(), 30); } catch (e) { return; }
+  if (!f.items.length) return;
+  const ack = loadFloorAck();
+  const now = new Date().toISOString();
+  for (const x of f.items) ack[x.sku] = now;
+  saveFloorAck(ack);
+  renderAnomalySummary();
+  showToast(`已收起 ${f.items.length} 項,${STOCK_FLOOR_SNOOZE_DAYS} 天內不再提`);
+}
+
+document.addEventListener("click", (e) => {
+  const b = (e.target && e.target.closest) ? e.target.closest("#floor-ack-btn") : null;
+  if (b) ackStockFloor();
+});
+
 function renderAnomalySummary() {
   const el = document.getElementById("anomaly-summary");
   if (!el) return;
   let a;
   try { a = scanAnomalies(allHistory(), 30); }
   catch (err) { console.warn("[anomaly] render failed", err); el.hidden = true; return; }
+  let f; try { f = scanStockFloor(allHistory(), 30); } catch (err) { f = { items: [], muted: 0 }; }
 
   const nUn = a.unmapped.reduce((s, x) => s + x.qty, 0);
   const nOver = a.over.reduce((s, x) => s + x.extra, 0);
+  const nFloor = f.items.length;
   // 沒事就整個不顯示 —— 零雜訊。有事才出現。
-  if (nUn === 0 && nOver === 0) { el.hidden = true; el.innerHTML = ""; return; }
+  // ⚠ 靜音中的見底項目不算「有事」(f.items 已經排除掉了), 所以按過「知道了」之後
+  //   如果只剩這一類, 整個區塊會收乾淨, 不會留一行空的在那裡。
+  if (nUn === 0 && nOver === 0 && nFloor === 0) { el.hidden = true; el.innerHTML = ""; return; }
 
   const bits = [];
   if (nUn > 0) bits.push(`對不到商品 <strong>${nUn}</strong> 件`);
   if (nOver > 0) bits.push(`多裝 <strong>${nOver}</strong> 件`);
+  if (nFloor > 0) bits.push(`庫存帳見底 <strong>${nFloor}</strong> 項`);
 
   let detail = "";
   if (nUn > 0) {
@@ -13050,6 +13146,24 @@ function renderAnomalySummary() {
     }
     if (a.over.length > 8) detail += `<div style="margin-top:3px;">…另外還有 ${a.over.length - 8} 筆</div>`;
     detail += `<div style="margin-top:4px; color:var(--text-soft);">多出去的貨不會自己回來,查一下是刷錯還是連動規則多加。</div>`;
+  }
+  if (nFloor > 0) {
+    detail += `<div style="margin-top:8px; font-weight:700;">🧯 庫存帳已經扣到 0,卻還在繼續出貨</div>`;
+    for (const x of f.items.slice(0, 8)) {
+      detail += `<div style="margin-top:3px;">・${escapeHtml(x.sku)}
+        ${escapeHtml(String(x.name).slice(0, 20))}${String(x.name).length > 20 ? "…" : ""}
+        — 近 30 天出 <strong>${x.qty30}</strong> 件,庫存顯示 <strong>0</strong></div>`;
+    }
+    if (f.items.length > 8) detail += `<div style="margin-top:3px;">…另外還有 ${f.items.length - 8} 項</div>`;
+    detail += `<div style="margin-top:4px; color:var(--text-soft);">
+      扣帳扣到 0 就停住、不會變負數,所以這幾項的庫存數字<strong>只剩「至少少這麼多」的意思</strong>,
+      不能拿來判斷要不要補貨。<strong>盤這幾項就好,不用全盤</strong> —— 盤完數字就會回來。</div>`;
+    detail += `<div style="margin-top:7px;"><button class="btn outline sm" id="floor-ack-btn">
+      知道了,${STOCK_FLOOR_SNOOZE_DAYS} 天內不要再提這幾項</button></div>`;
+  }
+  if (f.muted > 0 && nFloor === 0 && nUn === 0 && nOver === 0) {
+    // 理論上走不到(上面已經 return), 留著是為了讓下一個人看懂 muted 的語意
+    detail += `<div style="color:var(--text-soft);">(另有 ${f.muted} 項庫存帳見底,已收起)</div>`;
   }
 
   el.hidden = false;
