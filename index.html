@@ -3557,7 +3557,7 @@ const SPEC_MAP_KEY = "picking_spec_map_v1";
 const SPEC_MAP_INIT_KEY = "picking_spec_map_init_v1";
 const PLATFORM_KEY = "picking_platform_v1";
 // App 版本號 (每次部署改這裡, 方便確認手機是否載到最新版)
-const APP_VERSION = "v14.21 · 2026-12-18";
+const APP_VERSION = "v14.23 · 2026-12-29";
 
 // ════════════════════════════════════════════════════════════════
 // 📓 App 狀態紀錄(事件/錯誤日誌)
@@ -4522,7 +4522,11 @@ function _dequeueFulfill(id) {
 }
 // 這些錯誤重試幾次都不會好 —— 留在佇列裡「標記起來」給人看, 但不再自動重試(以免一直打官網)。
 //   ⚠ 不可以直接丟掉:丟掉就又變成「官網停在未出貨而沒人知道」。
-const _FULFILL_FATAL = new Set(["order_not_found", "invalid_tracking_number", "trackingNo_required"]);
+//   ⚠ 2026/12/29 補上 stock_not_released:官網說「庫存還沒釋放」, 代表那張訂單在官網本身就卡住了,
+//     我們這邊重試幾次都不會改變官網的狀態。當天實測兩張單已經各試了 70 次和 45 次都還是同一個錯。
+//     而且補送是**一張等完才做下一張**, 這種永遠失敗的卡在前面 → 後面真正該回寫的單全部被拖慢
+//     (Kyle:「最近很常回寫很久」)。改成不自動重試, 但畫面上仍然列出來, 按「立刻重試」還是會試。
+const _FULFILL_FATAL = new Set(["order_not_found", "invalid_tracking_number", "trackingNo_required", "stock_not_released"]);
 async function flushPendingFulfill(opts) {
   opts = opts || {};
   if (_flushingFulfill) return;
@@ -4564,6 +4568,7 @@ function renderFulfillPending() {
     <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap;">
       <button class="btn sm" id="fulfill-retry-btn" style="background:var(--danger); color:#fff;">🔄 立刻重試</button>
       <button class="btn outline sm" id="fulfill-list-btn">查看清單</button>
+      ${fatal.length ? `<button class="btn outline sm" id="fulfill-dismiss-btn">✓ 這 ${fatal.length} 張不用回寫了</button>` : ""}
     </div>
   </div>`;
 }
@@ -4653,8 +4658,11 @@ async function _doKocaFulfill(entry, job) {
       : data.error === "invalid_tracking_number" ? "官網說宅配單號格式錯誤"
       : data.error === "order_not_ready" ? `官網說此單不可出貨 (${data.status || "?"})`
       : data.error === "order_not_found" ? "官網查無此訂單"
+      : data.error === "stock_not_released" ? "官網說這張單的庫存還沒釋放, 要到官網後台處理"
       : (data.error || res.status);
-    setTimeout(() => showToast(`⚠ 官網回寫失敗: ${msg}(已排入重試)`), 1000);
+    // 永久錯誤還說「已排入重試」會讓人以為它自己會好 → 分開講, 並指到真正要做的事。
+    const _tail = _FULFILL_FATAL.has(String(data.error || "")) ? "需要人工處理, 見出貨紀錄上方紅框" : "已排入重試";
+    setTimeout(() => showToast(`⚠ 官網回寫失敗: ${msg}(${_tail})`), 1000);
     console.warn("[koca-fulfill] failed", data);
     // 把算出來的單號一起回去, 讓佇列存起來 —— 下次重試就不必再依賴出貨紀錄還在不在
     return { done: false, error: String(data.error || res.status || "http_error"), trackingNo, carrierLabel };
@@ -7156,6 +7164,9 @@ function clearOrderModeFlags() {
   // 備註同理: 殘留的話下一張單會掛著別人的「本次不含…」, 比沒有提示更糟。
   state.kocaRemark = "";
   state.kocaRemarkApplied = null;
+  // 金額同理, 而且更要清:殘留 0 會讓下一張付費單被誤判成補寄單 → 連動不帶主機 → 漏出貨。
+  //   null = 還不知道(不等於 0 元), 兩者絕對不可以混用。
+  state.kocaAmount = null;
   // 通路訂單(蝦皮/MOMO)的備註橫幅同理 —— 不清的話同仁會對著上一張單的「不要折到」包這一箱。
   state.shopeeNote = null;
   // 「這是通路單」的旗標也要清 —— 殘留的話下一張 CSV / 手建單會沿用通路單的刷貨規則。
@@ -7324,6 +7335,25 @@ function _packSizeInName(name) {
 //
 //   ⚠ 比對一律共用 _parseExcludedFromRemark / _nameTokens / normalizeProdName,
 //     不另外寫一套文字規則(CLAUDE.md「同一件事寫兩份規則 = 改了一邊忘了另一邊, 而且沒有人會發現」)。
+// 💰 這張官網單是不是「免費補寄 / 僅寄單」?
+//
+//   Kyle 2026/12/18 確認:「**補寄都會是 0 元**」。
+//
+//   為什麼用金額而不是備註(我 2026/12/18 第一次就是挑錯判準):
+//     連動規則的**前提**是「買了收納包的人通常也買了主機」(歷史 16 筆加購單 1:1)。
+//     0 元代表客人**根本沒有買** —— 那個統計前提從一開始就不適用, 不是「可能不適用」。
+//     備註則是自由文字, 官網換個寫法就失效; 實測 KOCA1795415680826JRM(0 元、只有收納包)
+//     出貨單上根本沒有備註 → 只靠備註完全擋不到。**金額是結構事實, 用詞不會改變它。**
+//
+//   ⚠ null / undefined = 「還不知道」, **不等於 0 元**, 一律不可以當成補寄
+//     (CLAUDE.md「『不知道』被顯示成『沒發生』」)。
+//   ⚠ 已知限制:Worker 的 normalizeOrder 寫 `amount: Number(o.amount) || 0`,
+//     官網沒給金額時會被**壓成 0** → App 這邊分不出「0 元」和「沒給」。
+//     所以擋下來時**一定要跳訊息說明原因**:萬一真的誤擋在付費單上, 同仁當場就看得見。
+function _isFreeReshipOrder(amount) {
+  return typeof amount === "number" && Number.isFinite(amount) && amount === 0;
+}
+
 function _remarkExcludesItem(remark, it) {
   if (!remark || !it) return false;
   try {
@@ -8632,7 +8662,10 @@ function buildListFromKocaOrder(o, gate) {
   _lastBundleExpanded = null;
   // ⚠ 備註要從訂單物件 o 傳進去, **不可以**讓它自己讀 state.kocaRemark ——
   //   這一行比下面的 `state.kocaRemark = o.remark` 更早跑, state 裡還是上一張單的備註。
-  _expandKocaBundles(items, (o && o.remark) ? String(o.remark) : "");
+  //   金額同理 —— 而且一定要保留「沒給 = null」, 不可以寫 `Number(o.amount) || 0`,
+  //   那會把「不知道」變成「0 元」, 付費單就會被誤判成補寄單而漏帶主機。
+  _expandKocaBundles(items, (o && o.remark) ? String(o.remark) : "",
+                     (o && o.amount != null && Number.isFinite(Number(o.amount))) ? Number(o.amount) : null);
   // 必要商品 (自由計數)
   for (const p of library) {
     if (p.essential && !items.find(it => it.sku === p.sku)) {
@@ -8671,6 +8704,7 @@ function buildListFromKocaOrder(o, gate) {
     }
     reloadKocaOrderItems(o.orderId);
     state.kocaRemark = (o && o.remark) ? String(o.remark) : "";
+    state.kocaAmount = (o && o.amount != null && Number.isFinite(Number(o.amount))) ? Number(o.amount) : null;
     state.kocaRemarkApplied = applyRemarkExclusions();
     saveState();
     render();
@@ -8729,6 +8763,8 @@ function buildListFromKocaOrder(o, gate) {
   //   ⚠ 這段一定要讓同仁看到:套組會被展開成主機+收納包, 但備註明說這次不含收納包 →
   //     不講的話就會照清單裝進去, 多送一個。存進 state 讓撿貨頁一直掛著, 不是跳一下就消失的 toast。
   state.kocaRemark = (o && o.remark) ? String(o.remark) : "";
+  // 指定對應(applyKocaNameMapping)發生在建單之後, 要靠 state 才知道這張單是不是 0 元補寄。
+  state.kocaAmount = (o && o.amount != null && Number.isFinite(Number(o.amount))) ? Number(o.amount) : null;
   const _excl = _parseExcludedFromRemark(state.kocaRemark);
   const remarkNote = state.kocaRemark
     ? `<br><span style="display:inline-block;margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--danger-bg);color:var(--danger);border:1px solid var(--danger);">
@@ -8888,13 +8924,17 @@ function kocaBatchActive() {
 //
 // 所以: 問一次, 答「要」就照常加並預填(視同官網訂單本來就有), 答「不要」就完全不加。
 // 套組(_fromSpec)本來就已經拆好完整內容, 一律跳過不問。
-function _expandKocaBundles(items, remark) {
+function _expandKocaBundles(items, remark, amount) {
   if (!Array.isArray(items) || typeof BUNDLE_RULES === "undefined") return items;
+  // 💰 整張單 0 元 = 免費補寄 → 連動的前提(客人有買)不成立, 整張單都不連動。
+  //   放在最前面:這是「整張單」層級的判斷, 不是逐項判斷(CLAUDE.md「一項一項看, 沒看整單」)。
+  const _freeReship = _isFreeReshipOrder(amount);
   // 先算出「如果要加, 會加什麼」, 不動 items
   const plan = [];   // [{sku, name, qty}]
   const triggers = [];
   const askNames = [];   // 這次需要問一次的官網品名
   const blockedByRemark = [];   // 因為「僅寄單」而刻意不連動的 trigger 品名
+  const blockedFree = [];       // 因為「0 元免費補寄」而刻意不連動的 trigger 品名
   for (const it of items) {
     if (it.essential || it.unmapped) continue;
     if (it._fromSpec) continue; // 規格對應表已經拆好完整內容, 再展開一次會變兩倍 (買1組變主機2、濾芯8)
@@ -8905,8 +8945,9 @@ function _expandKocaBundles(items, remark) {
     const rule = BUNDLE_RULES.find(r => r.trigger === it.sku);
     if (!rule || !Array.isArray(rule.children)) continue;
 
-    // 🚫 僅寄單:備註說「本次不含這一項」, 但這張單要出的就是它 → 不可以帶出主機。
+    // 🚫 免費補寄(0 元)或 僅寄單(備註說本次不含這一項)→ 不可以帶出主機。
     //   不出聲會變成另一種靜默錯誤(同仁以為連動壞了跑去手動加), 所以要記下來講出來。
+    if (_freeReship) { blockedFree.push(it.name || it.sku); continue; }
     if (_remarkExcludesItem(remark, it)) { blockedByRemark.push(it.name || it.sku); continue; }
 
     // 🔴 修正一:子項已經在這張單上了, 就不要再加。
@@ -8967,6 +9008,10 @@ function _expandKocaBundles(items, remark) {
   }
   // 🚫 僅寄單擋下來的要講出來 —— 不講的話同仁會以為連動壞了, 跑去手動補一台主機,
   //    那就跟沒擋一樣。講清楚「為什麼不加」他才知道這是對的。
+  if (blockedFree.length > 0) {
+    const _f = [...new Set(blockedFree)].join("、");
+    setTimeout(() => showToast(`💰 這張單是 0 元(免費補寄)—— ${_f} 沒有帶出連動商品。請照清單正常出貨。\n⚠ 如果這其實是一張付費訂單,請告訴 Kyle(代表官網沒給金額)。`, 9000), 600);
+  }
   if (blockedByRemark.length > 0) {
     const _b = [...new Set(blockedByRemark)].join("、");
     setTimeout(() => showToast(`📄 這張單的備註寫「本次不含 ${_b}」—— 判定是僅寄單,沒有帶出連動商品。請照清單正常出貨。`, 8000), 600);
@@ -9894,7 +9939,9 @@ function applyKocaNameMapping() {
     // 🚫 僅寄單:備註說「本次不含這一項」, 而這張單要出的就是它 → 不連動。
     //   這條路(指定對應)以前完全沒有這道防線, 2026/12/18 Kyle 就是在這裡被加了一台主機。
     //   ⚠ 這裡用 state.kocaRemark 是對的 —— 指定對應發生在建單**之後**, 備註已經是這張單的。
-    if (_rule && _remarkExcludesItem(state.kocaRemark || "", { name: prod.name, sku: prod.sku })) {
+    if (_rule && _isFreeReshipOrder(state.kocaAmount)) {
+      setTimeout(() => showToast(`💰 這張單是 0 元(免費補寄)—— ${prod.name} 沒有帶出連動商品。請照清單正常出貨。\n⚠ 如果這其實是一張付費訂單,請告訴 Kyle(代表官網沒給金額)。`, 9000), 400);
+    } else if (_rule && _remarkExcludesItem(state.kocaRemark || "", { name: prod.name, sku: prod.sku })) {
       setTimeout(() => showToast(`📄 這張單的備註寫「本次不含 ${prod.name}」—— 判定是僅寄單,沒有帶出連動商品。請照清單正常出貨。`, 8000), 400);
     } else if (_rule && Array.isArray(_rule.children)) {
       const _trigQty = it.expected || 0;
@@ -12975,6 +13022,10 @@ function enqueuePendingCloudHistory(entry) {
   }
 }
 // 實際送一筆到雲端 (只回成敗, 不動佇列)
+// ⚠ 2026/12/29 改成連 HTTP 狀態碼一起回 —— 以前只回 true/false, 把「為什麼失敗」丟掉了。
+//   後果見 flushPendingCloudHistory():分不出「現在連不上」和「這一筆本身有問題」,
+//   兩種都 break → 一筆壞資料可以把整個佇列永久擋住。
+//   status 的意思: 0 = 連不上(斷網/逾時, 連回應都沒有) · 其餘 = 伺服器真的回的碼。
 async function _sendHistoryToCloud(entry) {
   try {
     const res = await fetch(settings.syncWorkerUrl.replace(/\/$/, "") + "/api/history/add", {
@@ -12982,10 +13033,14 @@ async function _sendHistoryToCloud(entry) {
       headers: { "Content-Type": "application/json", "X-Spidey-Key": settings.spideyKey || "" },
       body: JSON.stringify({ entry }),
     });
-    return !!(res && res.ok);
-  } catch (e) { console.warn("[cloud-history] push failed", e); return false; }
+    return { ok: !!(res && res.ok), status: (res && res.status) || 0 };
+  } catch (e) { console.warn("[cloud-history] push failed", e); return { ok: false, status: 0 }; }
 }
-// 把佇列裡積著的紀錄重推 (網路恢復 / 開 App / 推成功 / 開出貨紀錄時觸發)
+// 這一筆「送幾次都不會成功」—— 記 id, 不改 entry 本身。
+//   ⚠ 不可以寫進 entry:entry 會整個 JSON.stringify 送上雲, 多塞欄位等於偷偷改出貨紀錄的內容。
+//   不持久化是刻意的:重開 App 就當它沒事, 再試一次, 避免一次誤判害那筆永遠不再嘗試。
+const _cloudSyncBad = new Map();   // id -> HTTP status
+// 把佇列裡積著的紀錄重推 (網路恢復 / 開 App / 推成功 / 開出貨紀錄 / 定時重試 時觸發)
 async function flushPendingCloudHistory() {
   if (_flushingCloudHistory) return;
   if (!cloudHistoryEnabled() || pendingCloudHistory.length === 0) return;
@@ -12994,10 +13049,22 @@ async function flushPendingCloudHistory() {
   let drained = 0;
   try {
     for (const entry of pendingCloudHistory.slice()) {
-      const ok = await _sendHistoryToCloud(entry);
-      if (!ok) break;                 // 還是不通 → 停手, 等下次觸發, 不狂打
-      _dequeueCloudHistory(entry.id);
-      drained++;
+      const r = await _sendHistoryToCloud(entry);
+      if (r.ok) {
+        _cloudSyncBad.delete(entry.id);
+        _dequeueCloudHistory(entry.id);
+        drained++;
+        continue;
+      }
+      // 🔌 連不上 / 伺服器暫時不行 → 停手, 等下次觸發。(原本就是這樣, 是對的:沒網路時狂打沒意義)
+      if (r.status === 0 || r.status === 408 || r.status === 429 || r.status >= 500) break;
+      // 🧱 4xx = 這一筆本身有問題 (格式/金鑰/太大), 送幾次都不會成功。
+      //   以前這裡也 break → 2026/12/29 實際發生:52 筆出貨紀錄被排在前面的一筆擋住,
+      //   從 17:50 到 18:07 一筆都沒上雲, 而 Worker 完全正常。
+      //   現在改成「跳過它、繼續送後面的」, 但**絕不丟掉**:留在佇列裡 + 標記起來給人看。
+      _cloudSyncBad.set(entry.id, r.status);
+      console.error("[cloud-history] 這筆送不上去, 先跳過繼續送後面:", entry.id, "HTTP", r.status);
+      continue;
     }
   } finally {
     _flushingCloudHistory = false;
@@ -13006,6 +13073,7 @@ async function flushPendingCloudHistory() {
     console.log("[cloud-history] 補送成功", drained, "筆, 佇列剩", pendingCloudHistory.length);
     if (typeof showToast === "function") showToast(`☁ 已補上雲端 ${drained} 筆出貨紀錄`);
   }
+  renderCloudSyncStatus();
 }
 // ☁ 雲端同步狀態列 —— 兩種「電腦看不到手機刷的單」的原因都要講出來:
 //   (1) 這台根本沒設雲端 → pushHistoryToCloud 第一行就 return, 紀錄只留本機, 不推也不排隊
@@ -13244,11 +13312,18 @@ function renderCloudSyncStatus() {
     return;
   }
   if (pend > 0) {
+    // 🧱 其中有幾筆是「送幾次都不會成功」—— 要分開講。
+    //   不分開的話, 畫面只會說「連上網路會自動補送」, 但那幾筆連上網路也補不了,
+    //   人就會一直等一個不會發生的事 (2026/12/29 那 52 筆就是這樣卡住的)。
+    const bad = (typeof _cloudSyncBad !== "undefined")
+      ? pendingCloudHistory.filter(e => e && _cloudSyncBad.has(e.id)) : [];
     el.hidden = false;
     el.innerHTML = `
       <div style="border:1px solid var(--danger); background:var(--danger-bg); color:var(--danger); border-radius:10px; padding:10px 12px; font-size:0.78rem; line-height:1.6;">
         <strong>⚠ 有 ${pend} 筆出貨紀錄還沒上傳到雲端</strong><br>
         <span style="color:var(--text-soft);">其他裝置暫時看不到這幾筆。資料沒有不見,連上網路會自動補送。</span><br>
+        ${bad.length ? `<div style="margin-top:4px; font-weight:700;">其中 ${bad.length} 筆需要人工處理(雲端拒收, 補送也不會成功):${escapeHtml(bad.slice(0,3).map(e => `${e.id}(HTTP ${_cloudSyncBad.get(e.id)})`).join("、"))}${bad.length > 3 ? " …" : ""}<br>
+        <span style="font-weight:400;">請把這幾個編號告訴 Kyle —— 這幾筆目前只存在這台裝置裡。</span></div>` : ""}
         <button class="btn outline sm" id="cloud-sync-retry" style="margin-top:6px;">↻ 現在補送</button>
       </div>`;
     return;
@@ -13279,11 +13354,13 @@ async function pushHistoryToCloud(entry) {
     renderCloudSyncStatus();
     return;
   }
-  const ok = await _sendHistoryToCloud(entry);
-  if (ok) {
+  const r = await _sendHistoryToCloud(entry);
+  if (r.ok) {
+    _cloudSyncBad.delete(entry.id);
     _dequeueCloudHistory(entry.id);   // 若之前排過, 清掉
     if (pendingCloudHistory.length > 0) flushPendingCloudHistory(); // 順手補之前卡住的
   } else {
+    if (r.status && r.status < 500 && r.status !== 408 && r.status !== 429) _cloudSyncBad.set(entry.id, r.status);
     enqueuePendingCloudHistory(entry);
   }
 }
@@ -19923,11 +20000,74 @@ document.addEventListener("click", (ev) => {
     alert(`還沒回寫官網的訂單 (${pendingFulfill.length} 張)\n\n${txt}\n\n` +
       `這些貨已經出了, 但官網那邊還是「未出貨」。\n請到官網後台手動標記, 或確認訂單編號是否正確。`);
   }
+  // ✓ 把「永遠回寫不成功」的單從清單移除 —— 這條出路以前完全沒有。
+  //   2026/12/29 實際卡住的兩張是 12/04 和 12/18 的異常訂單(官網回 stock_not_released),
+  //   官網那邊根本不存在要被標記的狀態, 但 App 沒有任何辦法把它們拿掉 →
+  //   紅色警告永遠掛著, 久了就沒有人當一回事, 真的有新的單卡住也看不出來。
+  //   (CLAUDE.md「失敗路徑一律要有出路, 不留死路」)
+  // ⚠ 只能移除標為 fatal 的。還在重試中的(網路問題)不可以被一起清掉 —— 那才是真的會補成功的單。
+  if (ev.target && ev.target.id === "fulfill-dismiss-btn") {
+    const fatal = pendingFulfill.filter(x => x && x.fatal);
+    if (!fatal.length) return;
+    const list = fatal.map(x => `  ${x.kocaOrderId} (${x.lastError || "?"})`).join("\n");
+    if (!confirm(
+      `把這 ${fatal.length} 張從「還沒回寫」清單移除?\n\n${list}\n\n` +
+      `【確定】= 這幾張不用回寫了(訂單取消/異常單, 或你已經到官網後台手動標記過)\n` +
+      `【取消】= 先不要動\n\n` +
+      `※ 出貨紀錄本身不會被刪, 只是不再提醒要回寫官網。\n` +
+      `※ 只會移除「重試也不會成功」的那幾張, 還在重試的不受影響。`)) return;
+    for (const x of fatal) _dequeueFulfill(x.id);
+    try {
+      logEvent("info", "手動移除官網回寫提醒",
+        `${fatal.length} 張不再提醒回寫官網`,
+        { 訂單: fatal.map(x => `${x.kocaOrderId}(${x.lastError || "?"}, 試過 ${x.tries || 0} 次)`) });
+    } catch (e) {}
+    renderFulfillPending();
+    showToast(`✓ 已移除 ${fatal.length} 張。出貨紀錄還在, 只是不再提醒回寫官網。`, 5000);
+  }
 });
 // 出貨紀錄雲端補送: 開機若有積著沒上雲的紀錄, 稍後補推 (等 settings/網路就緒)
 setTimeout(() => { try { flushPendingCloudHistory(); } catch (e) {} }, 2500);
 // 官網回寫補送: 開機先讀佇列、畫出警告橫幅, 再試一次補回寫
 setTimeout(() => { try { loadPendingFulfill(); renderFulfillPending(); flushPendingFulfill(); } catch (e) {} }, 3000);
+
+// ===== 📶 兩個補送佇列的「自己定時再試」(v14.23) =====
+// 為什麼需要:在這之前, 補送只有四個觸發點 —— 開機、online 事件、切到出貨紀錄分頁、手動按鈕。
+//   倉庫的 WiFi 常常是「連著但封包送不出去」, 這種時候 navigator.onLine **仍然是 true**,
+//   所以 online 事件永遠不會發生; 如果又沒有人剛好去切分頁, 佇列就一直躺在那裡沒人動。
+//   2026/12/29 實際發生:手機 52 筆出貨紀錄停在 17:50, 到 18:07 一筆都沒補上去, 而 Worker 完全正常。
+//   → 有東西積著就自己定時試。
+// ⚠ 間隔會自己拉長, 不可以固定短間隔:網路真的斷掉時, 固定 30 秒就是整個下午每 30 秒打一次。
+//   有進展(佇列變短)→ 回到 30 秒; 沒進展 → 加倍, 最多 5 分鐘。
+const SYNC_RETRY_MIN_MS = 30000, SYNC_RETRY_MAX_MS = 300000;
+let _syncRetryMs = SYNC_RETRY_MIN_MS;
+let _syncRetryTimer = null;
+function _queuedCount() {
+  const a = (typeof pendingCloudHistory !== "undefined" && pendingCloudHistory) ? pendingCloudHistory.length : 0;
+  const b = (typeof pendingFulfill !== "undefined" && pendingFulfill) ? pendingFulfill.length : 0;
+  return a + b;
+}
+function _scheduleSyncRetry(ms) {
+  if (_syncRetryTimer) clearTimeout(_syncRetryTimer);
+  _syncRetryTimer = setTimeout(_syncRetryTick, ms);
+}
+async function _syncRetryTick() {
+  try {
+    const before = _queuedCount();
+    if (before === 0) { _syncRetryMs = SYNC_RETRY_MIN_MS; _scheduleSyncRetry(SYNC_RETRY_MAX_MS); return; }
+    // 不帶 force → flushPendingFulfill 會自己跳過標為 fatal 的, 不會一直去打官網
+    try { await flushPendingCloudHistory(); } catch (e) {}
+    try { await flushPendingFulfill(); } catch (e) {}
+    const after = _queuedCount();
+    _syncRetryMs = (after < before) ? SYNC_RETRY_MIN_MS : Math.min(_syncRetryMs * 2, SYNC_RETRY_MAX_MS);
+    _scheduleSyncRetry(_syncRetryMs);
+  } catch (e) {
+    // ⚠ 這裡丟例外就等於這台從此不再自動補送 → 一定要排下一次
+    console.warn("[sync-retry] tick failed", e);
+    _scheduleSyncRetry(SYNC_RETRY_MAX_MS);
+  }
+}
+setTimeout(() => { try { _scheduleSyncRetry(SYNC_RETRY_MIN_MS); } catch (e) {} }, 8000);
 setTimeout(() => { try { checkStorageUsage(); } catch (e) {} }, 5000); // 開機估一次儲存空間, 接近上限就提醒
 // 資料安全: 此機未設定自動備份就提醒 (沒設 Discord = 資料只在本機, 換機/清快取會全沒)
 setTimeout(() => {
