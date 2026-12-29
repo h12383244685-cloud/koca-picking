@@ -13033,13 +13033,26 @@ async function _sendHistoryToCloud(entry) {
       headers: { "Content-Type": "application/json", "X-Spidey-Key": settings.spideyKey || "" },
       body: JSON.stringify({ entry }),
     });
-    return { ok: !!(res && res.ok), status: (res && res.status) || 0 };
+    const _ok = !!(res && res.ok);
+    if (_ok) _lastCloudPushOkAt = Date.now();   // 👈 最後一次「確定送得出去」的時間, 用來判斷網路活著
+    return { ok: _ok, status: (res && res.status) || 0 };
   } catch (e) { console.warn("[cloud-history] push failed", e); return { ok: false, status: 0 }; }
 }
 // 這一筆「送幾次都不會成功」—— 記 id, 不改 entry 本身。
 //   ⚠ 不可以寫進 entry:entry 會整個 JSON.stringify 送上雲, 多塞欄位等於偷偷改出貨紀錄的內容。
 //   不持久化是刻意的:重開 App 就當它沒事, 再試一次, 避免一次誤判害那筆永遠不再嘗試。
 const _cloudSyncBad = new Map();   // id -> HTTP status
+// 連續失敗次數 (id -> 次數) + 最後一次成功送出的時間。
+//   ⚠ 2026/12/29 第二輪才補上的, 因為只看 HTTP 碼不夠:
+//   當天實測手機 241 筆 / 雲端 189 筆, 兩邊同時 +10 但**差距一直卡在 52** ——
+//   新單推得上去(所以網路是通的), 佇列裡那 52 筆一筆都推不動。
+//   如果排頭那筆是連線層級就失敗(fetch 直接丟例外 → status 0, 例如資料太大被切斷),
+//   只看狀態碼的版本仍然會 break → 一樣永遠卡住。
+//   → 加一條:「別人送得出去, 只有你一直送不出去」= 問題在你, 不是網路, 跳過你。
+const _cloudFailCount = new Map();
+let _lastCloudPushOkAt = 0;
+const CLOUD_SKIP_AFTER_FAILS = 3;          // 同一筆連續失敗幾次才判定它是元凶
+const CLOUD_NET_ALIVE_MS = 10 * 60 * 1000; // 多久內有成功過, 才算「網路是活的」
 // 把佇列裡積著的紀錄重推 (網路恢復 / 開 App / 推成功 / 開出貨紀錄 / 定時重試 時觸發)
 async function flushPendingCloudHistory() {
   if (_flushingCloudHistory) return;
@@ -13052,12 +13065,25 @@ async function flushPendingCloudHistory() {
       const r = await _sendHistoryToCloud(entry);
       if (r.ok) {
         _cloudSyncBad.delete(entry.id);
+        _cloudFailCount.delete(entry.id);
         _dequeueCloudHistory(entry.id);
         drained++;
         continue;
       }
+      const fails = (_cloudFailCount.get(entry.id) || 0) + 1;
+      _cloudFailCount.set(entry.id, fails);
       // 🔌 連不上 / 伺服器暫時不行 → 停手, 等下次觸發。(原本就是這樣, 是對的:沒網路時狂打沒意義)
-      if (r.status === 0 || r.status === 408 || r.status === 429 || r.status >= 500) break;
+      if (r.status === 0 || r.status === 408 || r.status === 429 || r.status >= 500) {
+        // …除非「網路明明是活的, 只有這一筆一直送不出去」。
+        //   判準兩個都要成立, 才不會在真的斷網時把整個佇列掃過一遍狂打:
+        //     (a) 這一筆已經連續失敗 3 次以上
+        //     (b) 最近 10 分鐘內有別的紀錄成功送上去過 (新出的單會一直推, 所以這個時間很準)
+        const netAlive = (Date.now() - _lastCloudPushOkAt) < CLOUD_NET_ALIVE_MS;
+        if (!(fails >= CLOUD_SKIP_AFTER_FAILS && netAlive)) break;
+        _cloudSyncBad.set(entry.id, r.status);
+        console.error("[cloud-history] 網路是通的, 但這筆連續失敗", fails, "次 → 先跳過繼續送後面:", entry.id);
+        continue;
+      }
       // 🧱 4xx = 這一筆本身有問題 (格式/金鑰/太大), 送幾次都不會成功。
       //   以前這裡也 break → 2026/12/29 實際發生:52 筆出貨紀錄被排在前面的一筆擋住,
       //   從 17:50 到 18:07 一筆都沒上雲, 而 Worker 完全正常。
