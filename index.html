@@ -3559,7 +3559,7 @@ const SPEC_MAP_KEY = "picking_spec_map_v1";
 const SPEC_MAP_INIT_KEY = "picking_spec_map_init_v1";
 const PLATFORM_KEY = "picking_platform_v1";
 // App 版本號 (每次部署改這裡, 方便確認手機是否載到最新版)
-const APP_VERSION = "v14.29 · 2026-12-30";
+const APP_VERSION = "v14.30 · 2026-12-30";
 
 // ════════════════════════════════════════════════════════════════
 // 📓 App 狀態紀錄(事件/錯誤日誌)
@@ -8727,7 +8727,11 @@ function _renderShopeePoolStatus(d) {
   let chanTxt = "";
   if (chans) {
     const order = ["shopee", "momo", "coupang"];
-    const keys = Object.keys(chans).sort((a, b) => {
+    // 😴 休眠的通路不顯示 —— 跟紅條同一條規則(Worker 的 CHAN_DORMANT_DAYS)。
+    //   ⚠ 2026/12/30 的教訓:紅條和這條小字是**兩支各自在畫**。
+    //   v14.29 只修了紅條, Kyle 當場就看到這裡還在列 manual-test / manual-test-cleanup / 官方 ——
+    //   正是 CLAUDE.md 寫的「只修了一半的同類問題」。同一個資料來源的每一個顯示處都要一起改。
+    const keys = Object.keys(chans).filter(k => !(chans[k] || {}).dormant).sort((a, b) => {
       const ia = order.indexOf(a), ib = order.indexOf(b);
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     });
