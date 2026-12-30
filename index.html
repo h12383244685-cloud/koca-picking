@@ -2721,6 +2721,7 @@ footer.summary-bar {
         <h3 style="margin: 0 0 6px; font-size: 0.95rem;">📦 本機儲存空間</h3>
         <div id="storage-usage"></div>
         <button class="btn full outline" id="storage-refresh-btn" style="margin-top: 10px;">↻ 重新計算</button>
+        <button class="btn full outline" id="storage-resync-btn" style="margin-top: 8px;">☁ 檢查並補推沒上雲的紀錄</button>
         <button class="btn full outline" id="storage-cleanup-btn" style="margin-top: 8px;">🧹 清掉雲端已保存的舊出貨紀錄</button>
         <button class="btn full danger" id="storage-purge-btn" style="margin-top: 8px;">🗑 清空本機全部出貨紀錄(雲端保留)</button>
         <button class="btn full outline" id="dup-override-log-btn" style="margin-top: 8px;">⛔ 查看「重複出貨放行」紀錄</button>
@@ -3557,7 +3558,7 @@ const SPEC_MAP_KEY = "picking_spec_map_v1";
 const SPEC_MAP_INIT_KEY = "picking_spec_map_init_v1";
 const PLATFORM_KEY = "picking_platform_v1";
 // App 版本號 (每次部署改這裡, 方便確認手機是否載到最新版)
-const APP_VERSION = "v14.23 · 2026-12-29";
+const APP_VERSION = "v14.24 · 2026-12-30";
 
 // ════════════════════════════════════════════════════════════════
 // 📓 App 狀態紀錄(事件/錯誤日誌)
@@ -4506,14 +4507,16 @@ function loadPendingFulfill() {
   try { const s = localStorage.getItem(PENDING_FULFILL_KEY); if (s) { const a = JSON.parse(s); if (Array.isArray(a)) pendingFulfill = a; } }
   catch (e) { console.warn("[koca-fulfill] 佇列載入失敗", e); }
 }
-function _enqueueFulfill(job) {
+// quiet = true → 「送出前先排隊」的預防性排隊(見 pushKocaFulfill), 不是真的失敗 → 先不要畫紅框。
+//   送成功會馬上 _dequeueFulfill 把它拿掉, 紅框不該為了正常的一張單閃一下。
+function _enqueueFulfill(job, quiet) {
   if (!job || !job.kocaOrderId) return;
   const i = pendingFulfill.findIndex(x => x && x.id === job.id);
   if (i >= 0) pendingFulfill[i] = { ...pendingFulfill[i], ...job };
   else pendingFulfill.push(job);
   if (pendingFulfill.length > PENDING_FULFILL_MAX) pendingFulfill = pendingFulfill.slice(-PENDING_FULFILL_MAX);
   savePendingFulfill();
-  renderFulfillPending();
+  if (!quiet) renderFulfillPending();
 }
 function _dequeueFulfill(id) {
   const before = pendingFulfill.length;
@@ -4582,14 +4585,29 @@ async function pushKocaFulfill(entry) {
   //   補寄是「同一張訂單的第二個包裹」, 不是「這張訂單被出貨了」。
   if (entry.orderType === "replacement" || entry.orderType === "return" || entry.orderType === "inbound") return;
   if (!settings.syncWorkerUrl) return;
+  // 🛟 先排隊, 再送 —— 理由同 pushHistoryToCloud(2026/12/30 的資料遺失)。
+  //   批次結算時這支是跟雲端紀錄同一批丟進限流器的, App 被關掉 → fetch 永遠不 resolve →
+  //   跑不到下面的 if (!r.done) → 這張單不進佇列, 官網就永遠停在「未掃碼」且沒人知道。
+  //   ⚠ 已經在佇列裡的不要覆蓋 —— 會把重試次數歸零。
+  const _t = _fulfillTrackingOf(entry, null);
+  if (!pendingFulfill.some(x => x && x.id === entry.id)) {
+    _enqueueFulfill({
+      id: entry.id, kocaOrderId: entry.kocaOrderId,
+      trackingNo: _t.trackingNo, carrierLabel: _t.carrierLabel,
+      at: new Date().toISOString(), tries: 0, lastError: "", fatal: false,
+    }, true);
+  }
   const r = await _doKocaFulfill(entry);
-  if (!r.done) {
+  if (r.done) {
+    _dequeueFulfill(entry.id);   // 回寫成功 → 從佇列移除
+  } else {
     // ❗ 失敗不可以就這樣算了 —— 進補送佇列, 開機/網路恢復/開出貨紀錄時會自動再試。
     _enqueueFulfill({
       id: entry.id, kocaOrderId: entry.kocaOrderId,
       // 🔑 單號要跟著佇列走。只存 id 的話, 重試時萬一出貨紀錄已經不在,
       //   就再也湊不出 trackingNo → 宅配單永遠回寫不成功(見 _doKocaFulfill 開頭的說明)。
-      trackingNo: r.trackingNo || null, carrierLabel: r.carrierLabel || null,
+      //   (2026/12/30 再補:先排隊那筆已經存好單號了, 這裡若拿不到就沿用, 不可以蓋成 null。)
+      trackingNo: r.trackingNo || _t.trackingNo || null, carrierLabel: r.carrierLabel || _t.carrierLabel || null,
       at: new Date().toISOString(), tries: 1,
       lastError: r.error || "unknown", fatal: _FULFILL_FATAL.has(r.error),
     });
@@ -4603,14 +4621,14 @@ async function pushKocaFulfill(entry) {
 //   宅配單官網要求 trackingNo 必填 → 400 → **永遠重試不成功, 那張單在官網永遠「未出貨」**。
 //   (CLAUDE.md:「傳了一個沒有人收的參數」+「失敗路徑一律要有出路, 不留死路」)
 //   修法:佇列自己帶著物流單號, 這裡拿它當後備 —— 佇列要能獨立完成任務, 不依賴另一份可能已經不在的資料。
-async function _doKocaFulfill(entry, job) {
-  if (!entry || !entry.kocaOrderId) return { done: false, error: "no_order_id" };
-  if (!settings.syncWorkerUrl) return { done: false, error: "no_worker_url" };
-
-  // 物流單號: 從已完成的包裹裡挑「真的是物流業者的單號」的那個。
-  // 官網訂單編號 (KOCA…) 本身不是物流單號, 不能當 trackingNo 送回去。
+// 從出貨紀錄(或佇列那筆)挑出「真的是物流業者的單號」。
+//   官網訂單編號 (KOCA…) 本身不是物流單號, 不能當 trackingNo 送回去。
+//   ⚠ 2026/12/30 抽出來共用:pushKocaFulfill 改成「送出前先排隊」後, 排進佇列的那一筆
+//     就得先知道單號 —— 不然 App 中途被關掉, 佇列裡留下的會是一筆沒有單號的工作,
+//     正好踩進 _doKocaFulfill 下面寫的那條死路。兩邊共用同一支, 不要各寫一份。
+function _fulfillTrackingOf(entry, job) {
   let trackingNo = null, carrierLabel = null;
-  for (const p of (entry.parcels || [])) {
+  for (const p of ((entry && entry.parcels) || [])) {
     // v3.5 起官網單的 p.id = KOCA 訂單編號, 物流號(黑貓/超商)存在 p.trackingNo → 兩個都要看, trackingNo 優先
     const cands = [p && p.trackingNo, p && p.id].filter(Boolean);
     for (const id of cands) {
@@ -4629,6 +4647,13 @@ async function _doKocaFulfill(entry, job) {
     trackingNo = String(job.trackingNo);
     carrierLabel = job.carrierLabel || null;
   }
+  return { trackingNo, carrierLabel };
+}
+async function _doKocaFulfill(entry, job) {
+  if (!entry || !entry.kocaOrderId) return { done: false, error: "no_order_id" };
+  if (!settings.syncWorkerUrl) return { done: false, error: "no_worker_url" };
+
+  const { trackingNo, carrierLabel } = _fulfillTrackingOf(entry, job);
   // 沒抓到也照送: 官網說「訂單已有托運單號者可免」(綠界建的單以綠界為準), 超商取貨也會忽略 trackingNo。
 
   try {
@@ -4668,7 +4693,9 @@ async function _doKocaFulfill(entry, job) {
     return { done: false, error: String(data.error || res.status || "http_error"), trackingNo, carrierLabel };
   } catch (e) {
     console.warn("[koca-fulfill] network error", e);
-    return { done: false, error: "network" };   // 斷網/逾時 → 一定要重試
+    // ⚠ 2026/12/30: 這條以前沒把單號帶回去 —— 斷網重試時佇列那筆的 trackingNo 會被寫成 null,
+    //   正好是上面那條死路(出貨紀錄若已不在, 宅配單就再也湊不出單號)。跟上面那條一樣帶回去。
+    return { done: false, error: "network", trackingNo, carrierLabel };   // 斷網/逾時 → 一定要重試
   }
 }
 
@@ -5533,6 +5560,68 @@ async function cleanupLocalHistory() {
   renderStorageUsage();
   if (typeof renderHistory === "function") renderHistory();
   showToast(`✓ 已清掉 ${removable.length} 筆本機舊紀錄, 騰出約 ${_mb(freed)} MB(雲端那份完好)`);
+}
+
+// ☁ 補推「本機有、雲端沒有」的出貨紀錄。
+//
+// 為什麼需要這一支:2026/12/29 掉了 52 筆。批次結算(「完成總訂單」)把 43 張單丟進限流器慢慢送,
+//   App 在送完之前被關掉(17:50, 下班時間), 還沒輪到的那些 fetch 永遠不會 resolve ——
+//   跑不到「失敗才排隊」那一行, 所以它們**從頭到尾沒進過補送佇列**(事後佇列顯示 0 筆)。
+//   任何自動重試都碰不到它們, 雲端查無、官網也停在「未掃碼」, 而且畫面上沒有任何提示。
+//   pushHistoryToCloud / pushKocaFulfill 已經改成「先排隊再送」, 以後不該再發生;
+//   這一支是給「已經發生的」用的, 也是日後任何原因造成落差時的統一補救入口。
+//
+// ⚠ 只寫雲端, 本機 history 一個字都不動 —— 補救工具不可以順手改到憑證資料。
+// ⚠ 推完一定要再讀一次雲端驗證。不能只信 HTTP 200:Worker 存不進去時仍然回 200,
+//   「真的在不在雲端」只有重讀才算數。
+async function resyncMissingToCloud() {
+  if (!cloudHistoryEnabled()) { alert("⚠ 這台沒有設定雲端(⚙ 外部整合要填 Spidey Key), 沒辦法補推。"); return; }
+  if (!history.length) { alert("本機沒有出貨紀錄, 沒有東西要補。"); return; }
+  showToast("正在跟雲端核對全部紀錄…", 8000);
+  if (!(await ensureFullCloudHistory(true))) {
+    alert("⚠ 連不上雲端或讀取失敗, 什麼都沒做。\n\n沒核對過就推, 可能推出重複的。請確認網路後再試一次。");
+    return;
+  }
+  const inCloud = new Set((cloudHistory || []).map(e => e && e.id).filter(Boolean));
+  const missing = history.filter(e => e && e.id && e.completedAt && !inCloud.has(e.id));
+  if (!missing.length) {
+    alert(`✓ 全部對得上, 沒有要補的。\n\n本機 ${history.length} 筆\n雲端完整歷史 ${(cloudHistory || []).length} 筆`);
+    return;
+  }
+  const _dk = iso => { const d = new Date(iso); return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`; };
+  const byDay = {};
+  for (const e of missing) { const k = _dk(e.completedAt); byDay[k] = (byDay[k] || 0) + 1; }
+  const lines = Object.keys(byDay).sort().map(k => `  ${k}  ${byDay[k]} 筆`).join("\n");
+  if (!confirm(`找到 ${missing.length} 筆「本機有、雲端沒有」的出貨紀錄:\n\n${lines}\n\n要補推到雲端嗎?\n\n・只新增雲端沒有的, 已經在雲端的一筆都不碰(不會變成重複出貨)\n・本機紀錄完全不動\n・推上去之後, 別台和統計分析才看得到`)) return;
+
+  showToast(`正在補推 ${missing.length} 筆…`, 10000);
+  let sent = 0;
+  await _mapLimit(missing, 3, async (e) => {   // 限流 3:補推通常量大, 別把 Worker 打爆
+    const r = await _sendHistoryToCloud(e);
+    if (r.ok) sent++;
+    else console.warn("[resync] 這筆沒推成功", e.id, "HTTP", r.status);
+  });
+  // 🔍 驗證:重讀雲端, 看它們真的在不在。推送回 ok 不等於雲端真的存了。
+  showToast("推完了, 正在跟雲端確認…", 8000);
+  const verified = await ensureFullCloudHistory(true);
+  if (!verified) {
+    alert(`已送出 ${sent} / ${missing.length} 筆, 但接著重讀雲端失敗, 所以**沒辦法確認真的存進去了**。\n\n本機紀錄完全沒動, 可以等一下再按一次這個按鈕重新核對。`);
+    return;
+  }
+  const after = new Set((cloudHistory || []).map(e => e && e.id).filter(Boolean));
+  const still = missing.filter(e => !after.has(e.id));
+  renderStorageUsage();
+  if (typeof renderHistory === "function") renderHistory();
+  if (!still.length) {
+    try { logEvent("info", "補推雲端", `${missing.length} 筆補上雲端, 已重讀雲端確認`); } catch (err) {}
+    alert(`✓ ${missing.length} 筆全部補上去了, 而且重讀雲端確認過了。\n\n現在別台和統計分析都看得到這些紀錄。`);
+    showToast(`☁ 已補上 ${missing.length} 筆並確認`, 6000);
+    return;
+  }
+  try { logEvent("error", "補推雲端未完成", `${missing.length} 筆裡還有 ${still.length} 筆雲端仍查不到`, { 編號: still.slice(0, 10).map(e => e.id) }); } catch (err) {}
+  alert(`補上去 ${missing.length - still.length} 筆, 還有 ${still.length} 筆雲端仍然查不到。\n\n` +
+    `這幾筆的資料還**完整留在本機**, 沒有遺失, 可以再按一次試試。\n` +
+    `一直補不上去的話, 請把這幾個編號給 Kyle:\n${still.slice(0, 5).map(e => "  " + e.id).join("\n")}${still.length > 5 ? "\n  …" : ""}`);
 }
 
 // 🗑 清空本機「全部」出貨紀錄 —— 雲端那份完全不動, 統計照樣看得到。
@@ -12999,7 +13088,9 @@ function _dequeueCloudHistory(id) {
   if (pendingCloudHistory.length !== before) savePendingCloudHistory();
 }
 // 排進補送佇列 (同 id 取最新, 例如編輯紀錄後重推; 超過上限丟最舊, 資料本體仍在本機 history)
-function enqueuePendingCloudHistory(entry) {
+// quiet = true → 這是「送出前先排隊」的預防性排隊(見 pushHistoryToCloud), 不是真的失敗, 不要跳提示。
+//   佇列塞車的警告仍然會照跳 —— 那個是真的要讓人知道。
+function enqueuePendingCloudHistory(entry, quiet) {
   if (!entry || !entry.id) return;
   pendingCloudHistory = pendingCloudHistory.filter(e => e && e.id !== entry.id);
   pendingCloudHistory.push(entry);
@@ -13014,6 +13105,7 @@ function enqueuePendingCloudHistory(entry) {
     }
   }
   savePendingCloudHistory();
+  if (quiet) return;   // 預防性排隊 = 正常流程, 不吵使用者 (佇列塞車的警告在上面, 不受影響)
   console.warn("[cloud-history] 進補送佇列, 待網路恢復重推:", entry.id, "(佇列", pendingCloudHistory.length, "筆)");
   // 提示使用者「這筆暫時只在本機」(節流 20 秒, 避免整批連續失敗時洗版)
   if (typeof showToast === "function" && Date.now() - _cloudQueueToastAt > 20000) {
@@ -13033,9 +13125,23 @@ async function _sendHistoryToCloud(entry) {
       headers: { "Content-Type": "application/json", "X-Spidey-Key": settings.spideyKey || "" },
       body: JSON.stringify({ entry }),
     });
-    const _ok = !!(res && res.ok);
-    if (_ok) _lastCloudPushOkAt = Date.now();   // 👈 最後一次「確定送得出去」的時間, 用來判斷網路活著
-    return { ok: _ok, status: (res && res.status) || 0 };
+    const _http = !!(res && res.ok);
+    if (_http) _lastCloudPushOkAt = Date.now();   // 👈 最後一次「確定送得出去」的時間, 用來判斷網路活著
+    // ⚠ 2026/12/30:光看 HTTP 200 不夠。Worker 的 /api/history/add 就算一筆都沒存進去,
+    //   仍然回 200 + { ok:true, added:0, failed:[…] } —— 只有 body 裡看得出來
+    //   (picking_sync_worker.js 的 "failed 一律回給客戶端" 那一行)。
+    //   以前沒讀 body → 這種「假成功」會讓這筆被移出補送佇列, 然後安靜地消失, 畫面上什麼都不會說。
+    //   舊版 Worker 可能沒有 added 欄位 → 只有「看得到 added」才拿它判斷, 否則維持原本只看 HTTP。
+    let _stored = _http;
+    if (_http) {
+      const data = await res.json().catch(() => null);
+      if (data && typeof data.added === "number") {
+        const _failed = Array.isArray(data.failed) ? data.failed : [];
+        _stored = data.added > 0 && !_failed.some(f => f && f.id === entry.id);
+        if (!_stored) console.error("[cloud-history] 伺服器回 200 但沒存進去:", entry.id, data);
+      }
+    }
+    return { ok: _stored, status: (res && res.status) || 0 };
   } catch (e) { console.warn("[cloud-history] push failed", e); return { ok: false, status: 0 }; }
 }
 // 這一筆「送幾次都不會成功」—— 記 id, 不改 entry 本身。
@@ -13380,14 +13486,23 @@ async function pushHistoryToCloud(entry) {
     renderCloudSyncStatus();
     return;
   }
+  // 🛟 先排隊, 再送 —— 2026/12/30 查出來的資料遺失修正。
+  //   舊版是「送失敗才排隊」, 漏掉一種情況:**fetch 根本沒機會回來**。
+  //   批次結算(「完成總訂單」)會把 N 張單丟進 _mapLimit 限流器, 一次只送 5 張、慢慢送完,
+  //   畫面上只寫「請別關 App」。App 真的被關掉 / 切到背景被 iPhone 暫停時, 還沒輪到的那些
+  //   promise 就永遠不會 resolve → 跑不到下面的 else → 不排隊、不留痕跡、畫面也不顯示。
+  //   2026/12/29 就是這樣掉了 52 筆 (17:50 批次結算 43 張, 正好下班時間), 事後佇列顯示 0 筆,
+  //   雲端查無、官網也停在「未掃碼」—— 回寫跟雲端紀錄在同一批推送裡, 一起沒出去。
+  //   改成先排隊: App 中途被關掉, 紀錄還在佇列裡, 下次打開就自動補送。
+  enqueuePendingCloudHistory(entry, true);
   const r = await _sendHistoryToCloud(entry);
   if (r.ok) {
     _cloudSyncBad.delete(entry.id);
-    _dequeueCloudHistory(entry.id);   // 若之前排過, 清掉
+    _dequeueCloudHistory(entry.id);   // 送成功 → 從佇列移除
     if (pendingCloudHistory.length > 0) flushPendingCloudHistory(); // 順手補之前卡住的
   } else {
     if (r.status && r.status < 500 && r.status !== 408 && r.status !== 429) _cloudSyncBad.set(entry.id, r.status);
-    enqueuePendingCloudHistory(entry);
+    enqueuePendingCloudHistory(entry);   // 已經在佇列裡了; 這次是更新成最新內容 + 讓使用者知道
   }
 }
 // 開出貨紀錄時拉雲端最近 30 天 (節流 3 秒)
@@ -17953,6 +18068,17 @@ document.getElementById("bundle-restore-btn").addEventListener("click", () => {
 });
 
 document.getElementById("storage-refresh-btn").addEventListener("click", renderStorageUsage);
+// ☁ 補推沒上雲的紀錄。會跑一陣子(要讀兩次雲端 + 逐筆推), 期間把按鈕鎖起來避免按第二次。
+document.getElementById("storage-resync-btn").addEventListener("click", async (ev) => {
+  const btn = ev.currentTarget;
+  if (btn.disabled) return;
+  btn.disabled = true;
+  const _label = btn.textContent;
+  btn.textContent = "☁ 核對中…";
+  try { await resyncMissingToCloud(); }
+  catch (e) { console.error("[resync] failed", e); alert("⚠ 補推過程出錯:" + ((e && e.message) || e) + "\n\n本機紀錄沒有被動到。"); }
+  finally { btn.disabled = false; btn.textContent = _label; }
+});
 document.getElementById("storage-cleanup-btn").addEventListener("click", cleanupLocalHistory);
 document.getElementById("storage-purge-btn").addEventListener("click", purgeLocalHistory);
 // ⛔ 重複出貨放行紀錄 —— 留紀錄不給看等於沒留
