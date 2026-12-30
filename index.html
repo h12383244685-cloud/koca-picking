@@ -1777,7 +1777,11 @@ footer.summary-bar {
       <div id="shopee-order-status" class="hint" style="margin-top:8px;"></div>
     </div>
 
-    <!-- 多人協作入口 -->
+    <!-- 多人協作入口 ——
+         🚫 共同包貨已停用:由 ROOM_FEATURE_ENABLED = false 一處控制(見該常數附近的停用區塊)。
+         ⚠ 不要在這裡另外加 hidden —— 顯不顯示只能有**一個**地方管,
+           否則哪天要恢復, 改了開關卻還是不會出現(2026/12/30 紅條就是這樣修了一半)。
+         Kyle 2026/12/30:「不用刪先拿掉就好, 現在完全不會用到」—— 所以只停用, 不刪程式。 -->
     <div class="room-entry">
       <div class="room-entry-title"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-3px;"><circle cx="8" cy="9" r="2.6"/><circle cx="16" cy="9" r="2.6"/><path d="M3.5 19a4.5 4.5 0 0 1 9 0M11.5 19a4.5 4.5 0 0 1 9 0"/></svg> 共同包貨 (Cloudflare 同步)</div>
       <div class="room-entry-desc">建好清單會<strong>自動開房</strong>(需先在 ⚙ 外部整合 設定 Worker URL + 暱稱)。把 4 碼給同事,他按「🚪 加入房間」即可。開房卡片仍可手動補開。</div>
@@ -2701,11 +2705,16 @@ footer.summary-bar {
     <div id="settings-view-backup" class="settings-subview" hidden>
       <button class="settings-back-btn" data-settings-back>← 返回設定</button>
       <h3 style="margin: 0 0 8px;">💾 資料搬家 / 備份</h3>
-      <p class="hint">把整個 App 的資料 (商品庫 + 庫存 + 規格對應 + 出貨紀錄 + 設定) 存成一個 JSON 檔, 之後可以在另一個網址 / 手機匯入。</p>
+      <p class="hint" style="margin-bottom: 4px;">把整個 App 的資料存成一個 JSON 檔, 可以在另一支手機匯入。</p>
 
-      <p class="hint" style="background: var(--warn-bg); color: #92400e; padding: 10px; border-radius: 8px; font-size: 0.75rem; margin-top: 12px;">
-        ⚠ <strong>瀏覽器資料依「網址」分開</strong>。例如 koca-picking.pages.dev 跟 xxx.workers.dev 是兩個獨立的資料盒, 互相看不到。換網址前先匯出, 在新網址匯入, 才能延續。
-      </p>
+      <!-- ⚠ 這段只有「換手機 / 換網址」那一天才用得到, 平常佔掉將近一個畫面的高度。
+           收起來但留在原地 —— 刪掉的話, 真的要搬家的人就不知道有這個陷阱了。 -->
+      <details>
+        <summary style="font-size: 0.8rem;">⚠ 換網址 / 換手機前必看</summary>
+        <p class="hint" style="background: var(--warn-bg); color: #92400e; padding: 10px; border-radius: 8px; font-size: 0.75rem; margin-top: 8px;">
+          <strong>瀏覽器資料依「網址」分開</strong>。例如 koca-picking.pages.dev 跟 xxx.workers.dev 是兩個獨立的資料盒, 互相看不到。換網址前先匯出, 在新網址匯入, 才能延續。
+        </p>
+      </details>
 
       <input type="file" id="backup-import-file" accept=".json" style="display: none;">
       <div style="margin-top: 14px;">
@@ -2717,25 +2726,46 @@ footer.summary-bar {
 
       <!-- 📦 儲存空間: 瀏覽器給每個網址的 localStorage 額度固定約 5MB, 沒有 API 可以要求加大。
            所以這裡做兩件事: (1) 讓使用者看得到是誰在佔空間 (2) 提供「只清雲端已保存的舊紀錄」的安全出口。 -->
+      <!-- 📦 儲存空間 -->
       <div style="margin-top: 18px; border-top: 1px solid var(--border); padding-top: 14px;">
         <h3 style="margin: 0 0 6px; font-size: 0.95rem;">📦 本機儲存空間</h3>
         <div id="storage-usage"></div>
         <button class="btn full outline" id="storage-refresh-btn" style="margin-top: 10px;">↻ 重新計算</button>
-        <button class="btn full outline" id="storage-resync-btn" style="margin-top: 8px;">☁ 檢查並補推沒上雲的紀錄</button>
+      </div>
+
+      <!-- 🔧 修復工具:全部「只會補、不會刪」。
+           ⚠ 2026/12/30 Kyle:「設定那邊的選項要優化一下, 東西變得太多了, 尤其是資料搬家那邊」。
+           這頁本來是 10 顆長得一樣的按鈕排成一條, 兩顆會刪資料的就緊貼在修復鈕正下方 ——
+           手快一點就按錯, 而且按錯的那兩顆是刪東西的。現在按用途分三區, 刪資料的收進摺疊區。 -->
+      <div style="margin-top: 18px; border-top: 1px solid var(--border); padding-top: 14px;">
+        <h3 style="margin: 0 0 6px; font-size: 0.95rem;">🔧 出問題時用這幾個</h3>
+        <p class="hint" style="font-size: 0.7rem; margin: 0 0 10px;">
+          數字對不上、官網顯示未掃碼的時候用。<strong>這一區不會刪掉任何東西</strong>。
+        </p>
+        <button class="btn full outline" id="storage-resync-btn">☁ 檢查並補推沒上雲的紀錄</button>
         <button class="btn full outline" id="storage-refulfill-btn" style="margin-top: 8px;">🌐 補回寫官網訂單(未掃碼時用)</button>
-        <button class="btn full outline" id="storage-cleanup-btn" style="margin-top: 8px;">🧹 清掉雲端已保存的舊出貨紀錄</button>
-        <button class="btn full danger" id="storage-purge-btn" style="margin-top: 8px;">🗑 清空本機全部出貨紀錄(雲端保留)</button>
-        <button class="btn full outline" id="dup-override-log-btn" style="margin-top: 8px;">⛔ 查看「重複出貨放行」紀錄</button>
         <!-- 📓 App 狀態紀錄 (Kyle 2026/10/27, 為 1500 單尖峰做的):
              平常一天 15 箱, 出事會被人注意到; 一天 750 箱時沒有人會發現。 -->
         <button class="btn full outline" id="app-log-btn" style="margin-top: 8px;">📓 App 狀態紀錄(錯誤 / 事件)</button>
-        <p class="hint" style="font-size: 0.7rem; margin-top: 8px;">
+        <button class="btn full outline" id="dup-override-log-btn" style="margin-top: 8px;">⛔ 查看「重複出貨放行」紀錄</button>
+      </div>
+
+      <!-- ⚠ 刪資料的收在這裡, 預設摺起來。
+           刻意**不是**只把按鈕變紅就算 —— 要多按一下才看得到, 才不會手滑。 -->
+      <details style="margin-top: 18px; border-top: 1px solid var(--border); padding-top: 14px;">
+        <summary style="font-weight: 600; font-size: 0.9rem; color: var(--danger); cursor: pointer;">
+          ⚠ 清除本機資料(會刪東西)
+        </summary>
+        <p class="hint" style="font-size: 0.7rem; margin-top: 10px;">
           🧹 <strong>清掉舊的</strong>:只刪已確認存在雲端、且超過 14 天的。<br>
           🗑 <strong>全部清空</strong>:本機一次清乾淨(還沒推上雲端的仍會保留)。<br>
           兩個都會<strong>先跟雲端逐筆核對完整歷史</strong>才刪,雲端查不到的一筆都不動;清空時可以順便下載一份備份檔(可略過)。<br>
-          <strong>不會動到雲端</strong> —— 出貨紀錄頁和統計分析照樣看得到完整資料(統計會自動從雲端讀兩年份)。
+          <strong>不會動到雲端</strong> —— 出貨紀錄頁和統計分析照樣看得到完整資料。<br>
+          <span style="color: var(--danger);">⚠ 清空之前請先按上面的「☁ 檢查並補推沒上雲的紀錄」。</span>
         </p>
-      </div>
+        <button class="btn full outline" id="storage-cleanup-btn" style="margin-top: 10px;">🧹 清掉雲端已保存的舊出貨紀錄</button>
+        <button class="btn full danger" id="storage-purge-btn" style="margin-top: 8px;">🗑 清空本機全部出貨紀錄(雲端保留)</button>
+      </details>
 
       <details style="margin-top: 14px;">
         <summary>包含哪些資料?</summary>
@@ -3559,7 +3589,7 @@ const SPEC_MAP_KEY = "picking_spec_map_v1";
 const SPEC_MAP_INIT_KEY = "picking_spec_map_init_v1";
 const PLATFORM_KEY = "picking_platform_v1";
 // App 版本號 (每次部署改這裡, 方便確認手機是否載到最新版)
-const APP_VERSION = "v14.30 · 2026-12-30";
+const APP_VERSION = "v14.32 · 2026-12-30";
 
 // ════════════════════════════════════════════════════════════════
 // 📓 App 狀態紀錄(事件/錯誤日誌)
@@ -7976,12 +8006,24 @@ function kocaShippedMap() {
   }
   return m;
 }
+// 🕗 一律用台北時間 (UTC+8) 顯示, 不管這台裝置的時區設定是什麼。
+//   ⚠ 伺服器回的時間一律是 UTC(結尾 Z), 直接印出來會少 8 小時 ——
+//   早上 11:36 會顯示成 03:36, 看起來像「這台的時間壞掉了」。
+function twClock(iso) {
+  // ⚠ 空值要先擋。new Date(null) 是 0 而不是 NaN → 會印出「1970/01/01 08:00」,
+  //   看起來像一個真的時間, 比直接說「不明」更容易誤導。
+  if (!iso) return "(時間不明)";
+  const t = new Date(new Date(iso).getTime() + 8 * 3600 * 1000);
+  if (isNaN(t.getTime())) return String(iso || "");
+  return `${t.getUTCFullYear()}/${String(t.getUTCMonth() + 1).padStart(2, "0")}/${String(t.getUTCDate()).padStart(2, "0")} `
+       + `${String(t.getUTCHours()).padStart(2, "0")}:${String(t.getUTCMinutes()).padStart(2, "0")}`;
+}
 function fmtShippedWhen(iso) {
   if (!iso) return "(時間不明)";
   try {
     const d = new Date(iso);
     return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-  } catch (_) { return String(iso).slice(0, 16).replace("T", " "); }
+  } catch (_) { return twClock(iso); }   // ⚠ 這裡以前直接切字串 → 印出 UTC, 少 8 小時
 }
 
 // 把 Worker 回的錯誤翻成「看得懂、知道怎麼修」的訊息 (不外洩金鑰內容, 只用長度判斷)
@@ -18909,7 +18951,8 @@ document.getElementById("sync-test-btn").addEventListener("click", async () => {
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
     if (data && data.ok) {
-      alert(`✓ Worker 連線成功\n\n版本: ${data.version}\n伺服器時間: ${data.time}`);
+      // ⚠ data.time 是 UTC(結尾 Z)。直接印會少 8 小時, 看起來像伺服器時間壞掉。
+      alert(`✓ Worker 連線成功\n\n版本: ${data.version}\n伺服器時間: ${twClock(data.time)} (台北)`);
     } else {
       alert("⚠ 回應格式不對:\n" + JSON.stringify(data).substring(0, 200));
     }
