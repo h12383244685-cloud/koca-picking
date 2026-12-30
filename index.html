@@ -2722,6 +2722,7 @@ footer.summary-bar {
         <div id="storage-usage"></div>
         <button class="btn full outline" id="storage-refresh-btn" style="margin-top: 10px;">↻ 重新計算</button>
         <button class="btn full outline" id="storage-resync-btn" style="margin-top: 8px;">☁ 檢查並補推沒上雲的紀錄</button>
+        <button class="btn full outline" id="storage-refulfill-btn" style="margin-top: 8px;">🌐 補回寫官網訂單(未掃碼時用)</button>
         <button class="btn full outline" id="storage-cleanup-btn" style="margin-top: 8px;">🧹 清掉雲端已保存的舊出貨紀錄</button>
         <button class="btn full danger" id="storage-purge-btn" style="margin-top: 8px;">🗑 清空本機全部出貨紀錄(雲端保留)</button>
         <button class="btn full outline" id="dup-override-log-btn" style="margin-top: 8px;">⛔ 查看「重複出貨放行」紀錄</button>
@@ -3558,7 +3559,7 @@ const SPEC_MAP_KEY = "picking_spec_map_v1";
 const SPEC_MAP_INIT_KEY = "picking_spec_map_init_v1";
 const PLATFORM_KEY = "picking_platform_v1";
 // App 版本號 (每次部署改這裡, 方便確認手機是否載到最新版)
-const APP_VERSION = "v14.24 · 2026-12-30";
+const APP_VERSION = "v14.26 · 2026-12-30";
 
 // ════════════════════════════════════════════════════════════════
 // 📓 App 狀態紀錄(事件/錯誤日誌)
@@ -5583,16 +5584,33 @@ async function resyncMissingToCloud() {
     return;
   }
   const inCloud = new Set((cloudHistory || []).map(e => e && e.id).filter(Boolean));
-  const missing = history.filter(e => e && e.id && e.completedAt && !inCloud.has(e.id));
+  const _dk = iso => { const d = new Date(iso); return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`; };
+  // 🔒 只對「雲端確實載得回來的那一段時間」下結論。
+  //   ensureFullCloudHistory 一次要兩年, 但 /api/history/list 有 5000 筆上限, 超過就**砍掉最舊的**。
+  //   一天 180 筆的話, 5000 筆大概只回推 4 週 —— 比這更早的本機紀錄, 我們其實「不知道」雲端有沒有。
+  //   2026/12/30 Kyle 第一次用就踩到:一筆 9/9 的舊紀錄永遠補不上去、每次都報失敗,
+  //   其實只是這支看不到那麼遠。把「不知道」講成「雲端沒有」, 就是在製造假的資料遺失警報。
+  //   ⚠ 只在**真的被截斷**時才套這個保護。沒截斷 = 雲端那段期間就只有這些, 比它更早的本機紀錄
+  //     就是真的缺, 不可以用「不知道」把它蓋過去 —— 那會變成另一種靜默漏掉。
+  const _oldestLoaded = (!_cloudFullTruncated || !(cloudHistory || []).length) ? -Infinity
+    : (cloudHistory || []).reduce((m, e) => {
+        const t = e && e.completedAt ? Date.parse(e.completedAt) : NaN;
+        return isNaN(t) ? m : Math.min(m, t);
+      }, Infinity);
+  const _cand = history.filter(e => e && e.id && e.completedAt && !inCloud.has(e.id));
+  const missing = _cand.filter(e => Date.parse(e.completedAt) >= _oldestLoaded);
+  const tooOld = _cand.filter(e => Date.parse(e.completedAt) < _oldestLoaded);
+  const _oldNote = tooOld.length
+    ? `\n\n(另有 ${tooOld.length} 筆比 ${_dk(_oldestLoaded)} 還早。雲端一次讀不回那麼多筆, 讀不到就沒辦法判斷它在不在 —— 這次不動它們, 不是說它們有問題。)`
+    : "";
   if (!missing.length) {
-    alert(`✓ 全部對得上, 沒有要補的。\n\n本機 ${history.length} 筆\n雲端完整歷史 ${(cloudHistory || []).length} 筆`);
+    alert(`✓ ${_dk(_oldestLoaded)} 以後的紀錄全部對得上, 沒有要補的。\n\n本機 ${history.length} 筆\n雲端這次讀回 ${(cloudHistory || []).length} 筆${_oldNote}`);
     return;
   }
-  const _dk = iso => { const d = new Date(iso); return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`; };
   const byDay = {};
   for (const e of missing) { const k = _dk(e.completedAt); byDay[k] = (byDay[k] || 0) + 1; }
   const lines = Object.keys(byDay).sort().map(k => `  ${k}  ${byDay[k]} 筆`).join("\n");
-  if (!confirm(`找到 ${missing.length} 筆「本機有、雲端沒有」的出貨紀錄:\n\n${lines}\n\n要補推到雲端嗎?\n\n・只新增雲端沒有的, 已經在雲端的一筆都不碰(不會變成重複出貨)\n・本機紀錄完全不動\n・推上去之後, 別台和統計分析才看得到`)) return;
+  if (!confirm(`找到 ${missing.length} 筆「本機有、雲端沒有」的出貨紀錄:\n\n${lines}\n\n要補推到雲端嗎?\n\n・只新增雲端沒有的, 已經在雲端的一筆都不碰(不會變成重複出貨)\n・本機紀錄完全不動\n・推上去之後, 別台和統計分析才看得到${_oldNote}`)) return;
 
   showToast(`正在補推 ${missing.length} 筆…`, 10000);
   let sent = 0;
@@ -5614,7 +5632,7 @@ async function resyncMissingToCloud() {
   if (typeof renderHistory === "function") renderHistory();
   if (!still.length) {
     try { logEvent("info", "補推雲端", `${missing.length} 筆補上雲端, 已重讀雲端確認`); } catch (err) {}
-    alert(`✓ ${missing.length} 筆全部補上去了, 而且重讀雲端確認過了。\n\n現在別台和統計分析都看得到這些紀錄。`);
+    alert(`✓ ${missing.length} 筆全部補上去了, 而且重讀雲端確認過了。\n\n現在別台和統計分析都看得到這些紀錄。${_oldNote}`);
     showToast(`☁ 已補上 ${missing.length} 筆並確認`, 6000);
     return;
   }
@@ -5622,6 +5640,66 @@ async function resyncMissingToCloud() {
   alert(`補上去 ${missing.length - still.length} 筆, 還有 ${still.length} 筆雲端仍然查不到。\n\n` +
     `這幾筆的資料還**完整留在本機**, 沒有遺失, 可以再按一次試試。\n` +
     `一直補不上去的話, 請把這幾個編號給 Kyle:\n${still.slice(0, 5).map(e => "  " + e.id).join("\n")}${still.length > 5 ? "\n  …" : ""}`);
+}
+
+// 🌐 補推「沒有回寫成功」的官網訂單 —— 官網後台停在「未掃碼」的那些。
+//
+// 為什麼需要這一支(2026/12/30):
+//   官網回寫(pushKocaFulfill)和雲端紀錄(pushHistoryToCloud)是**兩條不同的路**,
+//   但批次結算時它們在同一批 _mapLimit 裡一起送。App 被關掉 → 兩條一起沒出去。
+//   所以 12/29 掉的那 52 筆, 補推雲端之後官網後台**仍然停在「未掃碼」**:
+//   雲端那顆按鈕只管雲端, 不會順手把官網也補上。
+//
+// 為什麼重送是安全的:
+//   ・官網對已經出過貨的單會擋下來(回 already_fulfilled), App 收到就當成完成
+//     (見 _doKocaFulfill 裡 "官網早就標了" 那一段) —— 不會重複開發票、不會蓋掉原單號。
+//   ・這裡只挑 entry.kocaFulfilled 還不是 true 的, 也就是**這台從來沒回寫成功過**的那些。
+//     已經成功的一張都不碰, 不會沒事去打官網。
+//   ・補寄/退貨不走這裡 —— pushKocaFulfill 自己就擋掉了(補寄再標一次會把原單的
+//     物流單號覆蓋成補寄的), 所以這支一律透過 pushKocaFulfill, 不直接call _doKocaFulfill。
+async function resyncMissingFulfill() {
+  if (!cloudHistoryEnabled()) { alert("⚠ 這台沒有設定雲端(⚙ 外部整合要填 Spidey Key), 沒辦法回寫官網。"); return; }
+  // ⚠ pushKocaFulfill 第一行就會被這個開關擋掉 —— 不先檢查的話, 這顆按鈕會**靜靜地什麼都不做**,
+  //   畫面上還會顯示「全部成功」。寧可明講, 也不要讓人以為補好了。
+  if (!settings.kocaFulfillEnabled) {
+    alert("⚠ 這台沒有開啟「官網自動回寫」, 所以補不了。\n\n請到 ⚙ 外部整合 把那個開關打開, 再按一次這顆按鈕。");
+    return;
+  }
+  if (!history.length) { alert("本機沒有出貨紀錄, 沒有東西要補。"); return; }
+  // 只挑:官網單 + 這台沒回寫成功過 + 已經結算完成的
+  const todo = history.filter(e => e && e.kocaOrderId && e.completedAt && e.kocaFulfilled !== true
+    && e.orderType !== "replacement" && e.orderType !== "return" && e.orderType !== "inbound");
+  if (!todo.length) {
+    alert("✓ 本機每一張官網單都已經回寫成功了, 沒有要補的。\n\n(官網後台若仍顯示未掃碼, 可能是別台刷的 —— 請在那台也按一次。)");
+    return;
+  }
+  const _dk = iso => { const d = new Date(iso); return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`; };
+  const byDay = {};
+  for (const e of todo) { const k = _dk(e.completedAt); byDay[k] = (byDay[k] || 0) + 1; }
+  const lines = Object.keys(byDay).sort().map(k => `  ${k}  ${byDay[k]} 筆`).join("\n");
+  if (!confirm(`找到 ${todo.length} 張「這台沒有回寫成功」的官網訂單:\n\n${lines}\n\n要重新回寫到官網嗎?\n\n・官網已經出過貨的單會自動跳過(不會重複開發票)\n・補寄和退貨不會送\n・本機紀錄完全不動`)) return;
+
+  showToast(`正在回寫 ${todo.length} 張…`, 10000);
+  let okCount = 0;
+  // 限流 3:這是打官網的正式 API, 不要一次灌太多。
+  await _mapLimit(todo, 3, async (e) => {
+    try { await pushKocaFulfill(e); } catch (err) { console.warn("[resync-fulfill] 這張出錯", e.kocaOrderId, err); }
+    if (e.kocaFulfilled === true) okCount++;
+  });
+  try { saveHistory(); } catch (err) {}
+  if (typeof renderFulfillPending === "function") renderFulfillPending();
+  if (typeof renderHistory === "function") renderHistory();
+  const left = todo.length - okCount;
+  if (!left) {
+    try { logEvent("info", "補推官網回寫", `${todo.length} 張官網訂單補回寫成功`); } catch (err) {}
+    alert(`✓ ${todo.length} 張全部回寫成功了。\n\n官網後台應該不會再顯示「未掃碼」。\n(後台有快取, 可能要重新整理一下才看得到。)`);
+    showToast(`🌐 已補回寫 ${todo.length} 張`, 6000);
+    return;
+  }
+  try { logEvent("error", "補推官網回寫未完成", `${todo.length} 張裡還有 ${left} 張沒成功`); } catch (err) {}
+  alert(`回寫成功 ${okCount} 張, 還有 ${left} 張沒成功。\n\n` +
+    `沒成功的已經排進補送佇列, 開 App 或網路恢復時會自動再試, 資料不會遺失。\n` +
+    `出貨紀錄頁上方的紅框會列出需要人工處理的那幾張。`);
 }
 
 // 🗑 清空本機「全部」出貨紀錄 —— 雲端那份完全不動, 統計照樣看得到。
@@ -13561,6 +13639,9 @@ function _mergeCloud(oldArr, newArr) {
 //   Worker 的 /api/history/list 支援 ?from=&to= 任意區間(資料永久保存), 這裡一次把整段拉回來。
 let _cloudFullLoaded = false;
 let _cloudFullLoadedAt = 0;
+// 上一次拉完整歷史時, 雲端有沒有因為 5000 筆上限而砍掉更舊的。
+//   true = 「比載回來最舊那筆更早的事情」我們一律不知道, 不可以當成雲端沒有 (見 resyncMissingToCloud)。
+let _cloudFullTruncated = false;
 async function ensureFullCloudHistory(force) {
   if (!cloudHistoryEnabled()) return false;
   if (!force && _cloudFullLoaded && Date.now() - _cloudFullLoadedAt < 120000) return true;  // 2 分鐘內不重拉
@@ -13576,6 +13657,7 @@ async function ensureFullCloudHistory(force) {
     cloudHistory = _mergeCloud(cloudHistory, data.entries.map(_normCloudEntry));
     _cloudFullLoaded = true;
     _cloudFullLoadedAt = Date.now();
+    _cloudFullTruncated = !!data.truncated;
     if (data.truncated) {
       console.warn("[cloud-history] 完整歷史被截斷, 統計可能不完整");
       setTimeout(() => showToast("⚠ 雲端歷史筆數太多被截斷, 統計可能不完整"), 400);
@@ -18077,6 +18159,17 @@ document.getElementById("storage-resync-btn").addEventListener("click", async (e
   btn.textContent = "☁ 核對中…";
   try { await resyncMissingToCloud(); }
   catch (e) { console.error("[resync] failed", e); alert("⚠ 補推過程出錯:" + ((e && e.message) || e) + "\n\n本機紀錄沒有被動到。"); }
+  finally { btn.disabled = false; btn.textContent = _label; }
+});
+
+document.getElementById("storage-refulfill-btn").addEventListener("click", async (ev) => {
+  const btn = ev.currentTarget;
+  if (btn.disabled) return;
+  btn.disabled = true;
+  const _label = btn.textContent;
+  btn.textContent = "🌐 回寫中…";
+  try { await resyncMissingFulfill(); }
+  catch (e) { console.error("[resync-fulfill] failed", e); alert("⚠ 補回寫過程出錯:" + ((e && e.message) || e) + "\n\n本機紀錄沒有被動到。"); }
   finally { btn.disabled = false; btn.textContent = _label; }
 });
 document.getElementById("storage-cleanup-btn").addEventListener("click", cleanupLocalHistory);
