@@ -3559,7 +3559,7 @@ const SPEC_MAP_KEY = "picking_spec_map_v1";
 const SPEC_MAP_INIT_KEY = "picking_spec_map_init_v1";
 const PLATFORM_KEY = "picking_platform_v1";
 // App 版本號 (每次部署改這裡, 方便確認手機是否載到最新版)
-const APP_VERSION = "v14.26 · 2026-12-30";
+const APP_VERSION = "v14.29 · 2026-12-30";
 
 // ════════════════════════════════════════════════════════════════
 // 📓 App 狀態紀錄(事件/錯誤日誌)
@@ -4531,6 +4531,38 @@ function _dequeueFulfill(id) {
 //     而且補送是**一張等完才做下一張**, 這種永遠失敗的卡在前面 → 後面真正該回寫的單全部被拖慢
 //     (Kyle:「最近很常回寫很久」)。改成不自動重試, 但畫面上仍然列出來, 按「立刻重試」還是會試。
 const _FULFILL_FATAL = new Set(["order_not_found", "invalid_tracking_number", "trackingNo_required", "stock_not_released"]);
+// 🚫 官網訂單「已經不可能再出貨」的狀態 —— 取消 / 退款 / 作廢。
+//   2026/12/30 Kyle 回報:官網後台看到一張已取消的單(KOCA1798266288954GNU, 貨到付款),
+//   問「取消的單是不是會一直卡在後台, 把後面的也卡住」。他是對的 ——
+//   取消的單回的是 order_not_ready, 而那個錯誤**不在 _FULFILL_FATAL 裡** → 每次都重試、永遠不會好,
+//   而補送是一張等完才做下一張, 它就坐在前面拖慢所有真正該回寫的單。
+//   這跟 12/29 的 stock_not_released(試了 70 次和 45 次)是同一個坑, 只是換個錯誤碼。
+// ⚠ 不可以把 order_not_ready 整個當成永久失敗 —— **未付款**也是這個錯誤,
+//   那種明天付了錢就該回寫, 判成永久失敗等於把一張真的要出的單丟掉。所以看 status, 不看錯誤碼。
+const _FULFILL_DEAD_STATUS = /cancel|refund|void|取消|退款|作廢/i;
+// 🔁 重試上限 —— 兜底用。
+//   官網以後多出一個我們沒列到的「永遠不會好」狀態時, 上面那條規則接不住, 但這條接得住。
+//   試了這麼多次還是同一個錯, 再試下去也只是一直打官網、一直拖慢後面的單。
+//   ⚠ 到了上限只是**停止自動重試**, 不是丟掉 —— 仍然留在佇列、仍然列在紅框、按「立刻重試」照樣會試。
+const _FULFILL_MAX_TRIES = 20;
+// 這一筆是不是「不要再自動重試了」。三種情況:原本就列為永久錯誤 / 官網說這單取消了 / 試太多次了。
+// 紅框上給人看的理由。錯誤碼(order_not_ready)對同仁和 Kyle 都沒有意義, 要講「所以是怎樣」。
+function _fulfillReasonText(job) {
+  const e = String((job && job.lastError) || ""), s = String((job && job.lastStatus) || "");
+  if (e === "order_not_ready" && _FULFILL_DEAD_STATUS.test(s)) return "官網已取消, 不用回寫";
+  if (e === "order_not_ready") return `官網說此單不可出貨${s ? "(" + s + ")" : ""}`;
+  if (e === "stock_not_released") return "官網庫存未釋放, 要到官網後台處理";
+  if (e === "order_not_found") return "官網查無此訂單";
+  if (e === "trackingNo_required") return "官網要求宅配單號";
+  if (e === "invalid_tracking_number") return "宅配單號格式錯誤";
+  if ((job && job.tries || 0) >= _FULFILL_MAX_TRIES) return `試了 ${job.tries} 次都失敗(${e})`;
+  return e || "不明原因";
+}
+function _fulfillIsDead(r, tries) {
+  if (_FULFILL_FATAL.has(r && r.error)) return true;
+  if (r && r.error === "order_not_ready" && _FULFILL_DEAD_STATUS.test(String(r.status || ""))) return true;
+  return (tries || 0) >= _FULFILL_MAX_TRIES;
+}
 async function flushPendingFulfill(opts) {
   opts = opts || {};
   if (_flushingFulfill) return;
@@ -4548,7 +4580,8 @@ async function flushPendingFulfill(opts) {
       else {
         job.tries = (job.tries || 0) + 1;
         job.lastError = r.error || "unknown";
-        job.fatal = _FULFILL_FATAL.has(r.error);
+        if (r.status) job.lastStatus = String(r.status);
+        job.fatal = _fulfillIsDead(r, job.tries);
         _enqueueFulfill(job);
       }
     }
@@ -4568,7 +4601,7 @@ function renderFulfillPending() {
       border-radius:10px; padding:10px 12px; margin-bottom:10px; font-size:0.82rem; line-height:1.6;">
     <div style="font-weight:800;">⚠ 有 ${n} 張官網訂單「還沒回寫成已出貨」</div>
     <div style="margin-top:3px; color:var(--text);">貨已經出了, 但官網那邊還停在未出貨 —— 客人看了可能以為沒寄。</div>
-    ${fatal.length ? `<div style="margin-top:4px; font-weight:700;">其中 ${fatal.length} 張需要人工處理:${escapeHtml(fatal.slice(0,5).map(x => `${x.kocaOrderId}(${x.lastError})`).join("、"))}</div>` : ""}
+    ${fatal.length ? `<div style="margin-top:4px; font-weight:700;">其中 ${fatal.length} 張需要人工處理:${escapeHtml(fatal.slice(0,5).map(x => `${x.kocaOrderId}(${_fulfillReasonText(x)})`).join("、"))}</div>` : ""}
     <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap;">
       <button class="btn sm" id="fulfill-retry-btn" style="background:var(--danger); color:#fff;">🔄 立刻重試</button>
       <button class="btn outline sm" id="fulfill-list-btn">查看清單</button>
@@ -4610,7 +4643,8 @@ async function pushKocaFulfill(entry) {
       //   (2026/12/30 再補:先排隊那筆已經存好單號了, 這裡若拿不到就沿用, 不可以蓋成 null。)
       trackingNo: r.trackingNo || _t.trackingNo || null, carrierLabel: r.carrierLabel || _t.carrierLabel || null,
       at: new Date().toISOString(), tries: 1,
-      lastError: r.error || "unknown", fatal: _FULFILL_FATAL.has(r.error),
+      lastError: r.error || "unknown", lastStatus: r.status ? String(r.status) : null,
+      fatal: _fulfillIsDead(r, 1),
     });
   }
 }
@@ -4691,7 +4725,11 @@ async function _doKocaFulfill(entry, job) {
     setTimeout(() => showToast(`⚠ 官網回寫失敗: ${msg}(${_tail})`), 1000);
     console.warn("[koca-fulfill] failed", data);
     // 把算出來的單號一起回去, 讓佇列存起來 —— 下次重試就不必再依賴出貨紀錄還在不在
-    return { done: false, error: String(data.error || res.status || "http_error"), trackingNo, carrierLabel };
+    // ⚠ 2026/12/30:status 也要帶回去。官網說「此單不可出貨」時, 真正的原因在 status 裡
+    //   (已取消 / 未付款 是兩回事:取消的永遠不會好, 未付款的可能明天就付了)。
+    //   不帶回去的話佇列只看得到 order_not_ready, 就分不出該不該繼續重試。
+    return { done: false, error: String(data.error || res.status || "http_error"),
+             status: (data && data.status) || null, trackingNo, carrierLabel };
   } catch (e) {
     console.warn("[koca-fulfill] network error", e);
     // ⚠ 2026/12/30: 這條以前沒把單號帶回去 —— 斷網重試時佇列那筆的 trackingNo 會被寫成 null,
@@ -5667,17 +5705,24 @@ async function resyncMissingFulfill() {
   }
   if (!history.length) { alert("本機沒有出貨紀錄, 沒有東西要補。"); return; }
   // 只挑:官網單 + 這台沒回寫成功過 + 已經結算完成的
-  const todo = history.filter(e => e && e.kocaOrderId && e.completedAt && e.kocaFulfilled !== true
+  const _cand = history.filter(e => e && e.kocaOrderId && e.completedAt && e.kocaFulfilled !== true
     && e.orderType !== "replacement" && e.orderType !== "return" && e.orderType !== "inbound");
+  // ⚠ 已經判定「不要再自動重試」的不要再打 —— 官網取消的單重打幾次都一樣,
+  //   只會每次都回報失敗, 讓人以為還有東西沒補好。它們在紅框裡有自己的說明和處理方式。
+  const dead = _cand.filter(e => pendingFulfill.some(p => p && p.id === e.id && p.fatal));
+  const todo = _cand.filter(e => !dead.some(d => d.id === e.id));
+  const _deadNote = dead.length
+    ? `\n\n(另有 ${dead.length} 張需要人工處理, 例如官網已取消的單 —— 這些重打也不會好, 沒有送。詳情見出貨紀錄上方紅框。)`
+    : "";
   if (!todo.length) {
-    alert("✓ 本機每一張官網單都已經回寫成功了, 沒有要補的。\n\n(官網後台若仍顯示未掃碼, 可能是別台刷的 —— 請在那台也按一次。)");
+    alert(`✓ 本機每一張該回寫的官網單都處理過了, 沒有要補的。${_deadNote}\n\n(官網後台若仍顯示未掃碼, 可能是別台刷的 —— 請在那台也按一次。)`);
     return;
   }
   const _dk = iso => { const d = new Date(iso); return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`; };
   const byDay = {};
   for (const e of todo) { const k = _dk(e.completedAt); byDay[k] = (byDay[k] || 0) + 1; }
   const lines = Object.keys(byDay).sort().map(k => `  ${k}  ${byDay[k]} 筆`).join("\n");
-  if (!confirm(`找到 ${todo.length} 張「這台沒有回寫成功」的官網訂單:\n\n${lines}\n\n要重新回寫到官網嗎?\n\n・官網已經出過貨的單會自動跳過(不會重複開發票)\n・補寄和退貨不會送\n・本機紀錄完全不動`)) return;
+  if (!confirm(`找到 ${todo.length} 張「這台沒有回寫成功」的官網訂單:\n\n${lines}\n\n要重新回寫到官網嗎?\n\n・官網已經出過貨的單會自動跳過(不會重複開發票)\n・補寄和退貨不會送\n・本機紀錄完全不動${_deadNote}`)) return;
 
   showToast(`正在回寫 ${todo.length} 張…`, 10000);
   let okCount = 0;
@@ -6010,9 +6055,129 @@ function loadCollapsed() {
 }
 function saveSpecMap() { try { localStorage.setItem(SPEC_MAP_KEY, JSON.stringify(specMap)); } catch(e) { console.warn("[storage] saveSpecMap", e); } }
 // 🔒 資料安全命脈: 必須誠實回傳成功/失敗 (見規範一-2)。呼叫端要尊重回傳值, 失敗時不可清資料。
+// ════════════════════════════════════════════════════════════════
+// 🗄 出貨紀錄的第二份本機儲存:IndexedDB
+//
+// 為什麼要有(2026/12/30, Kyle:「目前訂單會越來越多, 感覺現在的容量不太夠了」):
+//   localStorage 在 iPhone 上大約只有 **5 MB**。實測一筆出貨紀錄約 3 KB
+//   → 大概 1600 筆就滿。12 月平均一天 240 張(12/22 單日 633 張)→ **不到一週就會撞到**。
+//   撞到之後 saveHistory() 會回 false、跳一行 toast, 然後**那筆就是沒存進去** ——
+//   只有已經推上雲端的才活得下來。這是會掉憑證資料的等級。
+//
+// 為什麼不是「自動清掉舊的」就好:
+//   出貨紀錄頁要靠本機這份做**重複出貨偵測**。要壓到 5 MB 以內只能留 3 天左右,
+//   那等於把重複出貨的防線砍掉 —— 換一個更貴的問題, 不划算。
+//
+// 設計上刻意保守(出貨紀錄是憑證等級, 不接受「改完才發現漏了」):
+//   ・localStorage 照常寫, **一個字都沒改變**。裝得下的時候, 整個 App 的行為跟以前完全一樣。
+//   ・IndexedDB 是**多出來的一份**, 容量以百 MB 計。localStorage 滿了, 它還收得下。
+//   ・開機時先照舊從 localStorage 讀(同步、瞬間完成, 啟動流程完全不變),
+//     再非同步去 IndexedDB 把「localStorage 沒有的」補回記憶體 —— 只會**多**, 不會少。
+//   ・一筆一個 record, 只寫內容真的變過的那幾筆(用序列化字串比對)。
+//     全部序列化的成本本來就要付(localStorage 那行就是), 所以沒有變慢。
+const HISTORY_DB = "koca_picking", HISTORY_STORE = "history";
+let _idb = null, _idbFailed = false;
+const _idbSig = new Map();   // id → 上次寫進 IndexedDB 的 JSON, 用來只寫有變的
+function _idbOpen() {
+  if (_idb) return Promise.resolve(_idb);
+  if (_idbFailed || typeof indexedDB === "undefined") return Promise.resolve(null);
+  return new Promise(resolve => {
+    let req;
+    try { req = indexedDB.open(HISTORY_DB, 1); } catch (e) { _idbFailed = true; return resolve(null); }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(HISTORY_STORE)) db.createObjectStore(HISTORY_STORE, { keyPath: "id" });
+    };
+    req.onsuccess = () => { _idb = req.result; resolve(_idb); };
+    // ⚠ 打不開就安靜放棄, 不可以擋住出貨 —— localStorage 那條路還在。
+    req.onerror = () => { _idbFailed = true; console.warn("[idb] 打不開, 只用 localStorage"); resolve(null); };
+    req.onblocked = () => { _idbFailed = true; resolve(null); };
+  });
+}
+// 把目前的 history 同步進 IndexedDB(只寫有變的, 並刪掉已經不在的)。
+async function _idbSaveHistory() {
+  const db = await _idbOpen();
+  if (!db) return false;
+  const live = new Set();
+  const changed = [];
+  for (const e of history) {
+    if (!e || !e.id) continue;
+    live.add(e.id);
+    const j = JSON.stringify(e);
+    if (_idbSig.get(e.id) !== j) changed.push([e.id, j, e]);
+  }
+  // ⚠ 「該刪哪些」一定要問**資料庫實際有哪些**, 不可以只看 _idbSig。
+  //   _idbSig 只是這次開機以來的記憶 —— 它是空的(hydrate 還沒跑完 / 跑失敗)時,
+  //   算出來的待刪清單就是空的 → 清空本機之後 IndexedDB 還留著那些紀錄,
+  //   **下次開機 hydrate 又把它們補回來** = 清空無效、資料復活。2026/12/30 測試 K8 抓到。
+  const dbKeys = await new Promise(res => {
+    let tx; try { tx = db.transaction(HISTORY_STORE, "readonly"); } catch (e) { return res(null); }
+    const rq = tx.objectStore(HISTORY_STORE).getAllKeys();
+    rq.onsuccess = () => res(rq.result || []);
+    rq.onerror = () => res(null);
+  });
+  if (dbKeys === null) return false;   // 讀不到就別亂刪
+  const gone = dbKeys.filter(id => !live.has(id));
+  if (!changed.length && !gone.length) return true;
+  return new Promise(resolve => {
+    let tx;
+    try { tx = db.transaction(HISTORY_STORE, "readwrite"); } catch (e) { return resolve(false); }
+    const st = tx.objectStore(HISTORY_STORE);
+    try {
+      for (const [, , e] of changed) st.put(e);
+      for (const id of gone) st.delete(id);
+    } catch (e) { return resolve(false); }
+    tx.oncomplete = () => {
+      // ⚠ 簽章一定要**等交易真的完成**才更新。先更新的話, 交易失敗時我們會以為已經寫好了,
+      //   下次就跳過這幾筆 —— 那就是「以為存了其實沒存」。
+      for (const [id, j] of changed) _idbSig.set(id, j);
+      for (const id of gone) _idbSig.delete(id);
+      resolve(true);
+    };
+    tx.onerror = tx.onabort = () => { console.warn("[idb] 寫入失敗", tx.error); resolve(false); };
+  });
+}
+// 開機後把 IndexedDB 裡「記憶體沒有的」補回來。只加不刪。
+async function hydrateHistoryFromIDB() {
+  const db = await _idbOpen();
+  if (!db) return 0;
+  const rows = await new Promise(resolve => {
+    let tx; try { tx = db.transaction(HISTORY_STORE, "readonly"); } catch (e) { return resolve([]); }
+    const req = tx.objectStore(HISTORY_STORE).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => resolve([]);
+  });
+  const have = new Set(history.map(e => e && e.id).filter(Boolean));
+  let added = 0;
+  for (const e of rows) {
+    if (!e || !e.id) continue;
+    _idbSig.set(e.id, JSON.stringify(e));       // 已經在 DB 裡的, 記下簽章, 免得待會又整包重寫
+    if (!have.has(e.id)) { history.push(e); added++; }
+  }
+  if (added) {
+    history.sort((a, b) => String((b && b.completedAt) || "").localeCompare(String((a && a.completedAt) || "")));
+    console.warn("[idb] 從 IndexedDB 補回", added, "筆 localStorage 裡沒有的出貨紀錄");
+    try { logEvent("info", "本機紀錄補回", `${added} 筆出貨紀錄從 IndexedDB 補回記憶體(localStorage 可能曾經存不下)`); } catch (e) {}
+    try { renderHistory(); } catch (e) {}
+    try { renderStorageUsage(); } catch (e) {}
+  }
+  return added;
+}
+
 function saveHistory() {
+  // ① IndexedDB —— 容量大的那一份, 非同步寫。
+  //    不 await:saveHistory 有 17 個呼叫處且全是同步的, 改成 async 要動到整個出貨流程, 風險遠大於收益。
+  //    寫失敗只會 console 警告, 因為下面 localStorage 那條路還在, 而且下次 saveHistory 會再寫一次。
+  _idbSaveHistory().catch(e => console.warn("[idb] saveHistory", e));
+  // ② localStorage —— 跟以前一模一樣。裝得下的時候整個 App 行為不變。
   try { localStorage.setItem(HISTORY_KEY, JSON.stringify(history)); return true; }
-  catch(e) { notifyStorageFull("saveHistory"); return false; }
+  catch(e) {
+    // ⚠ 滿了不再是「資料沒了」—— IndexedDB 收下了。但仍然要講, 而且要講對:
+    //   這台已經超過 localStorage 的量, 該清一清(清掉舊的只刪雲端確認過的, 很安全)。
+    console.warn("[storage] localStorage 滿了, 這筆只存在 IndexedDB 和雲端");
+    notifyStorageFull("saveHistory");
+    return false;
+  }
 }
 function saveStock() {
   try { localStorage.setItem(STOCK_KEY, JSON.stringify(stockMap)); if (typeof scheduleMasterPush === "function") scheduleMasterPush(); return true; }
@@ -8494,6 +8659,11 @@ function _renderPoolHealthBanner(d) {
   const bad = [];
   for (const k of Object.keys(chans)) {
     const c = chans[k] || {};
+    // 😴 休眠的通路不吼(Worker 的 CHAN_DORMANT_DAYS 判的:超過 7 天沒推送)。
+    //   2026/12/30 Kyle 的紅條在叫三個根本不存在的通路(manual-test / manual-test-cleanup / 官方),
+    //   全都是測試留下的名字 —— 通路名冊只登記、不除名。假警報會害死真警報。
+    //   ⚠ 舊版 Worker 沒有 dormant 這個欄位 → undefined → 行為跟以前一樣, 不會因此漏吼。
+    if (c.dormant) continue;
     const label = _channelLabel(k);
     const a = (typeof c.ageMinutes === "number") ? c.ageMinutes : null;
     // 抓取端自己回報壞掉 → 優先講, 它最準(它當下就知道自己登出了)
@@ -12285,7 +12455,7 @@ document.getElementById("open-perf-stats-btn").addEventListener("click", () => {
   renderPerfStats(_perfRange);
   document.querySelectorAll("#perf-range-bar button").forEach(b => b.classList.toggle("active", b.dataset.perfRange === _perfRange));
   // 拉最新雲端紀錄 → 到手後重畫 (否則只看得到這台包的)
-  ensureFullCloudHistory().then(() => { if (!document.getElementById("perf-stats-modal").hidden) renderPerfStats(_perfRange); }).catch(() => {});
+  ensureFullCloudHistory(false, _rangeDays(_perfRange)).then(() => { if (!document.getElementById("perf-stats-modal").hidden) renderPerfStats(_perfRange); }).catch(() => {});
 });
 document.getElementById("perf-stats-close").addEventListener("click", () => {
   document.getElementById("perf-stats-modal").hidden = true;
@@ -12299,6 +12469,9 @@ document.getElementById("perf-range-bar").addEventListener("click", (e) => {
   _perfRange = btn.dataset.perfRange;
   document.querySelectorAll("#perf-range-bar button").forEach(b => b.classList.toggle("active", b === btn));
   renderPerfStats(_perfRange);
+  // ⚠ 換到更長的區間要再抓一次 —— 雲端現在是「只抓你在看的那段」(見 ensureFullCloudHistory)。
+  //   不補抓的話, 從「本週」切到「今年」會只看得到本週那幾天, 而且看起來像生意變差了。
+  ensureFullCloudHistory(false, _rangeDays(_perfRange)).then(() => { if (!document.getElementById("perf-stats-modal").hidden) renderPerfStats(_perfRange); }).catch(() => {});
 });
 
 document.getElementById("open-customers-btn").addEventListener("click", () => {
@@ -12323,7 +12496,7 @@ document.getElementById("open-top-sku-btn").addEventListener("click", () => {
   document.getElementById("top-sku-modal").hidden = false;
   renderTopSKUs(_tskuRange);
   document.querySelectorAll("#top-sku-range-bar button").forEach(b => b.classList.toggle("active", b.dataset.tskuRange === _tskuRange));
-  ensureFullCloudHistory().then(() => { if (!document.getElementById("top-sku-modal").hidden) renderTopSKUs(_tskuRange); }).catch(() => {});
+  ensureFullCloudHistory(false, _rangeDays(_tskuRange)).then(() => { if (!document.getElementById("top-sku-modal").hidden) renderTopSKUs(_tskuRange); }).catch(() => {});
 });
 document.getElementById("top-sku-close").addEventListener("click", () => {
   document.getElementById("top-sku-modal").hidden = true;
@@ -12337,6 +12510,7 @@ document.getElementById("top-sku-range-bar").addEventListener("click", (e) => {
   _tskuRange = btn.dataset.tskuRange;
   document.querySelectorAll("#top-sku-range-bar button").forEach(b => b.classList.toggle("active", b === btn));
   renderTopSKUs(_tskuRange);
+  ensureFullCloudHistory(false, _rangeDays(_tskuRange)).then(() => { if (!document.getElementById("top-sku-modal").hidden) renderTopSKUs(_tskuRange); }).catch(() => {});
 });
 
 // 📦 包材用量
@@ -12345,7 +12519,7 @@ document.getElementById("open-packaging-btn").addEventListener("click", () => {
   renderPackagingUsage(_pkgRange);
   document.querySelectorAll("#pkg-range-bar button").forEach(b => b.classList.toggle("active", b.dataset.pkgRange === _pkgRange));
   // 拉一次雲端再算 —— 包材是全公司一起用的, 只看這台會低估用量、叫貨會太晚
-  ensureFullCloudHistory().then(() => { if (!document.getElementById("packaging-modal").hidden) renderPackagingUsage(_pkgRange); }).catch(() => {});
+  ensureFullCloudHistory(false, _rangeDays(_pkgRange)).then(() => { if (!document.getElementById("packaging-modal").hidden) renderPackagingUsage(_pkgRange); }).catch(() => {});
 });
 document.getElementById("packaging-close").addEventListener("click", () => {
   document.getElementById("packaging-modal").hidden = true;
@@ -12359,6 +12533,7 @@ document.getElementById("pkg-range-bar").addEventListener("click", (e) => {
   _pkgRange = btn.dataset.pkgRange;
   document.querySelectorAll("#pkg-range-bar button").forEach(b => b.classList.toggle("active", b === btn));
   renderPackagingUsage(_pkgRange);
+  ensureFullCloudHistory(false, _rangeDays(_pkgRange)).then(() => { if (!document.getElementById("packaging-modal").hidden) renderPackagingUsage(_pkgRange); }).catch(() => {});
 });
 document.getElementById("pkg-export-csv").addEventListener("click", () => {
   const { rows, orderCount, days } = computePackagingUsage(_pkgRange);
@@ -13639,30 +13814,83 @@ function _mergeCloud(oldArr, newArr) {
 //   Worker 的 /api/history/list 支援 ?from=&to= 任意區間(資料永久保存), 這裡一次把整段拉回來。
 let _cloudFullLoaded = false;
 let _cloudFullLoadedAt = 0;
+// 上次載回來的是幾天份。要更長的區間時就得重拉(載過 7 天不等於 365 天也有了)。
+let _cloudFullDays = 0;
 // 上一次拉完整歷史時, 雲端有沒有因為 5000 筆上限而砍掉更舊的。
 //   true = 「比載回來最舊那筆更早的事情」我們一律不知道, 不可以當成雲端沒有 (見 resyncMissingToCloud)。
 let _cloudFullTruncated = false;
-async function ensureFullCloudHistory(force) {
+// 這次實際載回到哪一天為止(ISO 日期字串)。畫面要講「統計涵蓋到哪裡」就看這個。
+let _cloudFullOldestDay = null;
+// 統計頁的區間按鈕(今天/本週/本月/今年/全部)→ 要往回抓幾天。
+//   多抓一點點當緩衝(本週抓 14 天), 免得剛好卡在邊界上少一天。
+function _rangeDays(range) {
+  switch (String(range || "")) {
+    case "today": return 3;
+    case "week":  return 14;
+    case "month": return 45;
+    case "year":  return 400;
+    default:      return 730;   // "all" 或沒給 → 能抓多少算多少
+  }
+}
+// 一次抓太多會把手機記憶體吃爆:一筆約 5 KB, 20000 筆就 100 MB。
+//   到上限就停手, 並且**誠實說出涵蓋到哪一天** —— 這比「可能不完整」有用得多。
+const CLOUD_MAX_ENTRIES = 20000;
+const _ISO_DAY = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+// 抓一個區間。回傳 { entries, truncated } —— truncated = 這個區間還有更舊的沒回傳。
+async function _fetchCloudWindow(fromD, toD) {
+  const url = settings.syncWorkerUrl.replace(/\/$/, "")
+    + `/api/history/list?from=${_ISO_DAY(fromD)}&to=${_ISO_DAY(toD)}&limit=5000`;
+  const res = await fetch(url, { headers: { "X-Spidey-Key": settings.spideyKey || "" } });
+  const data = await res.json().catch(() => ({}));
+  if (!data || !data.ok || !Array.isArray(data.entries)) return null;
+  return { entries: data.entries, truncated: !!data.truncated };
+}
+
+// 📊 把雲端歷史載回來。
+//
+// ⚠ 2026/12/30 改寫。舊版是「一次要兩年, limit=5000」, 問題是:
+//   /api/history/list 的 5000 筆上限**砍的是比較舊的那些**。KOCA 12 月一天 240 張,
+//   5000 筆只回推得到 **三、四個星期** —— 於是「統計分析」看起來只有最近一個月有資料,
+//   而畫面上只寫「⚠ 雲端歷史筆數太多被截斷, 統計可能不完整」, 沒人知道到底看得到多久。
+//
+// 改成:**只抓你正在看的那段期間**, 而且分段抓, 一段若被截斷就把它對半拆開再抓,
+//   直到每一段都完整為止 → 選「本週 / 本月」時資料是**完整**的, 不再有截斷這回事。
+//   選「全部」仍可能撞到記憶體上限, 那時就明確講「統計只涵蓋到 X 年 X 月 X 日」。
+//
+// days = 要往回抓幾天。不給 = 730(沿用舊行為, 給還沒改的呼叫端用)。
+async function ensureFullCloudHistory(force, days) {
   if (!cloudHistoryEnabled()) return false;
-  if (!force && _cloudFullLoaded && Date.now() - _cloudFullLoadedAt < 120000) return true;  // 2 分鐘內不重拉
-  const to = new Date();
-  const from = new Date(to.getTime() - 730 * 86400000);   // 往回抓兩年
-  const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const want = Math.max(1, Math.min(730, days || 730));
+  // 已經載過「更長或一樣長」的區間, 而且還很新 → 不用重拉。
+  if (!force && _cloudFullLoaded && _cloudFullDays >= want && Date.now() - _cloudFullLoadedAt < 120000) return true;
+  const now = new Date();
+  const earliest = new Date(now.getTime() - want * 86400000);
+  let got = [], truncatedByCap = false;
+  // 由新往舊一段一段抓 —— 使用者最在意的是最近的, 萬一撞到上限, 砍掉的也是最舊的。
+  let winDays = 30, cursor = new Date(now.getTime());
   try {
-    const url = settings.syncWorkerUrl.replace(/\/$/, "")
-      + `/api/history/list?from=${iso(from)}&to=${iso(to)}&limit=5000`;
-    const res = await fetch(url, { headers: { "X-Spidey-Key": settings.spideyKey || "" } });
-    const data = await res.json().catch(() => ({}));
-    if (!data || !data.ok || !Array.isArray(data.entries)) return false;
-    cloudHistory = _mergeCloud(cloudHistory, data.entries.map(_normCloudEntry));
+    while (cursor > earliest && got.length < CLOUD_MAX_ENTRIES) {
+      let start = new Date(Math.max(earliest.getTime(), cursor.getTime() - winDays * 86400000));
+      const r = await _fetchCloudWindow(start, cursor);
+      if (!r) return false;                      // 連不上就整個失敗, 不可以回報「載好了」
+      if (r.truncated && winDays > 1) { winDays = Math.max(1, Math.floor(winDays / 2)); continue; }  // 太多 → 這段拆小再抓
+      got = got.concat(r.entries);
+      cursor = new Date(start.getTime() - 86400000);
+      if (!r.truncated && winDays < 30) winDays = Math.min(30, winDays * 2);   // 這段很空 → 下段抓大一點
+    }
+    truncatedByCap = got.length >= CLOUD_MAX_ENTRIES && cursor > earliest;
+    cloudHistory = _mergeCloud(cloudHistory, got.map(_normCloudEntry));
     _cloudFullLoaded = true;
     _cloudFullLoadedAt = Date.now();
-    _cloudFullTruncated = !!data.truncated;
-    if (data.truncated) {
-      console.warn("[cloud-history] 完整歷史被截斷, 統計可能不完整");
-      setTimeout(() => showToast("⚠ 雲端歷史筆數太多被截斷, 統計可能不完整"), 400);
+    _cloudFullDays = want;
+    _cloudFullTruncated = truncatedByCap;
+    _cloudFullOldestDay = truncatedByCap ? _ISO_DAY(cursor) : _ISO_DAY(earliest);
+    if (truncatedByCap) {
+      console.warn("[cloud-history] 到達筆數上限, 只涵蓋到", _cloudFullOldestDay);
+      const d = _cloudFullOldestDay.split("-");
+      setTimeout(() => showToast(`⚠ 資料太多, 統計只涵蓋到 ${d[0]}/${d[1]}/${d[2]} 為止`, 8000), 400);
     }
-    console.log("[cloud-history] 完整歷史已載入", cloudHistory.length, "筆");
+    console.log("[cloud-history] 已載入", cloudHistory.length, "筆, 涵蓋到", _cloudFullOldestDay);
     return true;
   } catch (e) { console.warn("[cloud-history] 完整歷史載入失敗", e); return false; }
 }
@@ -18006,6 +18234,11 @@ document.getElementById("test-mode-banner").addEventListener("click", () => {
 //   ⚠ 只拿掉憑證, 其他偏好設定照常備份 —— 不然還原回來整台要重設一遍, 大家就不備份了。
 const BACKUP_SECRET_FIELDS = ["spideyKey", "discordWebhook", "sheetsWebhook", "adminPin"];
 function _backupValueFor(k) {
+  // 🗄 出貨紀錄一律從**記憶體**拿, 不從 localStorage。
+  //   2026/12/30 起出貨紀錄同時存在 IndexedDB(見 saveHistory)。localStorage 滿了之後,
+  //   它那份會停在滿掉的那一刻, 而記憶體這份才是完整的(開機時會從 IndexedDB 補回來)。
+  //   ⚠ 這條特別要緊:purge(清空本機)會**先備份再刪**。備份若少了幾筆, 就是刪掉真的沒了。
+  if (k === HISTORY_KEY) { try { return JSON.stringify(history); } catch (e) { return localStorage.getItem(k); } }
   const v = localStorage.getItem(k);
   if (v === null || k !== SETTINGS_KEY) return v;
   try {
@@ -20123,6 +20356,9 @@ loadMenuQty();
 loadCollapsed();
 loadSpecMap();
 loadHistory();
+// 🗄 再去 IndexedDB 把 localStorage 沒裝下的補回來(只加不刪)。
+//   刻意**不 await**:開機流程保持同步、瞬間完成, 跟以前一樣。補回來之後會自己重畫。
+hydrateHistoryFromIDB().catch(e => console.warn("[idb] hydrate", e));
 loadPendingCloudHistory(); // 還原上次沒推成功的出貨紀錄補送佇列
 loadLogisticsCache();      // 還原物流狀態快取 (出貨紀錄徽章立即有東西看)
 applyRoleLock();           // 🔒 開機就套用裝置角色 (工讀生模式: 危險功能藏起來)
